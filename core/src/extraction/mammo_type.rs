@@ -6,7 +6,7 @@ use dicom_object::InMemDicomObject;
 use super::tags::{
     get_int_value, get_lowercase_string, get_multi_string_value, get_string_value,
     ACQUISITION_DEVICE_PROCESSING_DESCRIPTION, CODE_VALUE, CODING_SCHEME_DESIGNATOR,
-    CONCATENATION_UID, DERIVATION_CODE_SEQUENCE, DERIVATION_DESCRIPTION, IMAGE_TYPE, MANUFACTURER,
+    CONCATENATION_UID, DERIVATION_CODE_SEQUENCE, DERIVATION_DESCRIPTION, IMAGE_TYPE,
     MANUFACTURER_MODEL_NAME, MODALITY, NUMBER_OF_FRAMES, NUMBER_OF_TOMOSYNTHESIS_SOURCE_IMAGES,
     REFERENCED_SOP_CLASS_UID, SERIES_DESCRIPTION, SOP_CLASS_UID,
     SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE, SOURCE_IMAGE_SEQUENCE, TOMO_CLASS,
@@ -36,7 +36,7 @@ const EDGE_ENHANCEMENT_DERIVATION_CODE: &str = "113086";
 ///    f) exact ImageType component "TOMO" → TOMO
 ///    g) ambiguous single-frame volumetric tomo evidence → UNKNOWN
 ///    h) pixels contains "ORIGINAL" → FFDM
-///    i) Fujifilm single-frame 2D tomosynthesis signature → SYNTH
+///    i) single-frame 2D tomosynthesis signature → SYNTH
 ///    j) Legacy machine-specific rule (fdr-3000aws) → SYNTH
 /// 5. Default → FFDM
 pub fn extract_mammogram_type(dcm: &InMemDicomObject, is_sfm: bool) -> Result<MammogramType> {
@@ -125,7 +125,7 @@ pub fn extract_mammogram_type_impl(
         return Ok(MammogramType::Ffdm);
     }
 
-    if is_fujifilm_synth_2d(dcm, &img_type) {
+    if is_synth_2d_from_tomosynthesis(dcm, &img_type) {
         return Ok(MammogramType::Synth);
     }
 
@@ -142,17 +142,15 @@ pub fn extract_mammogram_type_impl(
     Ok(MammogramType::Ffdm)
 }
 
-/// Fujifilm S-View/S-View+ exports can omit both the SeriesDescription and
-/// GENERATED_2D marker. Recognize their combined header signature without a
-/// model-name allow-list or OCR. Acquisition evidence alone is insufficient:
+/// Synthesized 2D exports, including Fujifilm S-View/S-View+, can omit both
+/// SeriesDescription and GENERATED_2D. Infer their type from the combined
+/// header signature without manufacturer or model checks.
+/// Acquisition evidence alone is insufficient:
 /// require a derived primary presentation image with no slice/volume evidence.
-/// Numeric trailing ImageType values are Fujifilm's vendor-specific markers.
+/// Allow empty or numeric trailing ImageType values, including vendor markers.
 /// Keep this after explicit SYNTH, DBT MIP, TOMO and ambiguity classification.
-fn is_fujifilm_synth_2d(dcm: &InMemDicomObject, img_type: &ImageType) -> bool {
-    matches!(
-        get_lowercase_string(dcm, MANUFACTURER).trim(),
-        "fujifilm" | "fujifilm corporation"
-    ) && string_tag_eq(
+fn is_synth_2d_from_tomosynthesis(dcm: &InMemDicomObject, img_type: &ImageType) -> bool {
+    string_tag_eq(
         dcm,
         SOP_CLASS_UID,
         uids::DIGITAL_MAMMOGRAPHY_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION,
@@ -821,10 +819,31 @@ mod tests {
     }
 
     #[test]
-    fn fuji_s_view_requires_combined_vendor_and_2d_tomo_evidence() {
-        use super::super::tags::{MANUFACTURER, SOP_CLASS_UID};
+    fn synth_2d_signature_does_not_require_manufacturer_or_model() {
+        use super::super::tags::MANUFACTURER;
+        for manufacturer in [
+            Some("FUJIFILM Corporation"),
+            Some("Other vendor"),
+            Some(""),
+            None,
+        ] {
+            let mut dcm = fuji_s_view_header("FDR-4000AWS");
+            dcm.remove_element(MANUFACTURER_MODEL_NAME);
+            if let Some(value) = manufacturer {
+                put_str(&mut dcm, MANUFACTURER, VR::LO, value);
+            } else {
+                dcm.remove_element(MANUFACTURER);
+            }
+            let kind = extract_mammogram_type(&dcm, false).unwrap();
+            assert_eq!(kind, MammogramType::Synth, "manufacturer={manufacturer:?}");
+            assert_eq!(extract_dbt_object_kind(&dcm, kind), DbtObjectKind::None);
+        }
+    }
+
+    #[test]
+    fn synth_2d_requires_combined_2d_tomo_evidence() {
+        use super::super::tags::SOP_CLASS_UID;
         for tag in [
-            MANUFACTURER,
             SOP_CLASS_UID,
             TOMO_CLASS,
             NUMBER_OF_TOMOSYNTHESIS_SOURCE_IMAGES,
@@ -838,7 +857,6 @@ mod tests {
             );
         }
         for (tag, vr, value) in [
-            (MANUFACTURER, VR::LO, "Other vendor"),
             (
                 SOP_CLASS_UID,
                 VR::UI,

@@ -753,8 +753,11 @@ class TestFilterConfig:
 
 
 @pytest.mark.parametrize("model", ["FDR-4000AWS", "FDR-3000AWS", "another Fujifilm model"])
-def test_fujifilm_s_view_classification_and_selection(tmp_path, mammogram_dicom_factory, model):
-    """S-View+ headers must not compete with acquired FFDM by SOP UID."""
+@pytest.mark.parametrize("manufacturer", ["FUJIFILM Corporation", "Other vendor", "", None])
+def test_synth_2d_classification_and_selection(
+    tmp_path, mammogram_dicom_factory, model, manufacturer
+):
+    """Synthesized 2D headers must not compete with acquired FFDM by SOP UID."""
     records = []
     for suffix, derived in [("1", True), ("2", False)]:
         ds = mammogram_dicom_factory(
@@ -765,7 +768,11 @@ def test_fujifilm_s_view_classification_and_selection(tmp_path, mammogram_dicom_
             series_instance_uid=f"1.2.826.0.1.3680043.9.7777.20{suffix}",
             sop_instance_uid=f"1.2.826.0.1.3680043.9.7777.{suffix}",
         )
-        ds.Manufacturer = "FUJIFILM Corporation"
+        if manufacturer is None:
+            if "Manufacturer" in ds:
+                del ds.Manufacturer
+        else:
+            ds.Manufacturer = manufacturer
         ds.ManufacturerModelName = model
         ds.SeriesDescription = ""
         ds.ImageType = [
