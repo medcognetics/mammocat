@@ -6,10 +6,11 @@ use dicom_object::InMemDicomObject;
 use super::tags::{
     get_int_value, get_lowercase_string, get_multi_string_value, get_string_value,
     ACQUISITION_DEVICE_PROCESSING_DESCRIPTION, CODE_VALUE, CODING_SCHEME_DESIGNATOR,
-    CONCATENATION_UID, DERIVATION_CODE_SEQUENCE, DERIVATION_DESCRIPTION, IMAGE_TYPE,
+    CONCATENATION_UID, DERIVATION_CODE_SEQUENCE, DERIVATION_DESCRIPTION, IMAGE_TYPE, MANUFACTURER,
     MANUFACTURER_MODEL_NAME, MODALITY, NUMBER_OF_FRAMES, NUMBER_OF_TOMOSYNTHESIS_SOURCE_IMAGES,
-    REFERENCED_SOP_CLASS_UID, SERIES_DESCRIPTION, SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE,
-    SOURCE_IMAGE_SEQUENCE, TOMO_CLASS, VOLUMETRIC_PROPERTIES, VOLUME_BASED_CALCULATION_TECHNIQUE,
+    REFERENCED_SOP_CLASS_UID, SERIES_DESCRIPTION, SOP_CLASS_UID,
+    SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE, SOURCE_IMAGE_SEQUENCE, TOMO_CLASS,
+    VOLUMETRIC_PROPERTIES, VOLUME_BASED_CALCULATION_TECHNIQUE,
 };
 
 const DICOM_CODING_SCHEME: &str = "DCM";
@@ -35,7 +36,8 @@ const EDGE_ENHANCEMENT_DERIVATION_CODE: &str = "113086";
 ///    f) exact ImageType component "TOMO" → TOMO
 ///    g) ambiguous single-frame volumetric tomo evidence → UNKNOWN
 ///    h) pixels contains "ORIGINAL" → FFDM
-///    i) Machine-specific rule (fdr-3000aws) → SYNTH
+///    i) Fujifilm single-frame 2D tomosynthesis signature → SYNTH
+///    j) Legacy machine-specific rule (fdr-3000aws) → SYNTH
 /// 5. Default → FFDM
 pub fn extract_mammogram_type(dcm: &InMemDicomObject, is_sfm: bool) -> Result<MammogramType> {
     extract_mammogram_type_impl(dcm, is_sfm, false)
@@ -123,6 +125,10 @@ pub fn extract_mammogram_type_impl(
         return Ok(MammogramType::Ffdm);
     }
 
+    if is_fujifilm_synth_2d(dcm, &img_type) {
+        return Ok(MammogramType::Synth);
+    }
+
     // Vendor fallback inherited from the Python classifier
     if pixels == "derived"
         && exam == "primary"
@@ -134,6 +140,40 @@ pub fn extract_mammogram_type_impl(
 
     // Default
     Ok(MammogramType::Ffdm)
+}
+
+/// Fujifilm S-View/S-View+ exports can omit both the SeriesDescription and
+/// GENERATED_2D marker. Recognize their combined header signature without a
+/// model-name allow-list or OCR. Acquisition evidence alone is insufficient:
+/// require a derived primary presentation image with no slice/volume evidence.
+/// Numeric trailing ImageType values are Fujifilm's vendor-specific markers.
+/// Keep this after explicit SYNTH, DBT MIP, TOMO and ambiguity classification.
+fn is_fujifilm_synth_2d(dcm: &InMemDicomObject, img_type: &ImageType) -> bool {
+    matches!(
+        get_lowercase_string(dcm, MANUFACTURER).trim(),
+        "fujifilm" | "fujifilm corporation"
+    ) && string_tag_eq(
+        dcm,
+        SOP_CLASS_UID,
+        uids::DIGITAL_MAMMOGRAPHY_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION,
+    ) && get_int_value(dcm, NUMBER_OF_FRAMES).unwrap_or(1) == 1
+        && component_eq(&img_type.pixels, "derived")
+        && component_eq(&img_type.exam, "primary")
+        && img_type
+            .flavor
+            .as_ref()
+            .is_none_or(|value| value.trim().is_empty())
+        && img_type.extras.as_ref().is_none_or(|values| {
+            values
+                .iter()
+                .all(|value| value.trim().bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        && string_tag_eq(dcm, TOMO_CLASS, "tomosynthesis")
+        && get_int_value(dcm, NUMBER_OF_TOMOSYNTHESIS_SOURCE_IMAGES).is_some_and(|count| count > 1)
+        && !has_non_empty_tag(dcm, VOLUMETRIC_PROPERTIES)
+        && !has_non_empty_tag(dcm, VOLUME_BASED_CALCULATION_TECHNIQUE)
+        && !has_non_empty_tag(dcm, CONCATENATION_UID)
+        && !has_non_empty_tag(dcm, SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE)
 }
 
 /// Extracts DBT object representation from a DICOM file and mammogram type.
@@ -729,6 +769,132 @@ mod tests {
         assert_eq!(
             extract_dbt_object_kind(&dcm, MammogramType::Tomo),
             DbtObjectKind::Unknown
+        );
+    }
+
+    fn fuji_s_view_header(model: &str) -> InMemDicomObject {
+        // Header-only reproduction: no patient identifiers or image pixels.
+        let mut dcm = create_test_dicom("DERIVED|PRIMARY|||||||50000", "MG");
+        put_str(
+            &mut dcm,
+            super::super::tags::MANUFACTURER,
+            VR::LO,
+            "FUJIFILM Corporation",
+        );
+        put_str(&mut dcm, MANUFACTURER_MODEL_NAME, VR::LO, model);
+        put_str(
+            &mut dcm,
+            super::super::tags::SOP_CLASS_UID,
+            VR::UI,
+            uids::DIGITAL_MAMMOGRAPHY_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION,
+        );
+        put_str(&mut dcm, TOMO_CLASS, VR::CS, "TOMOSYNTHESIS");
+        put_str(
+            &mut dcm,
+            NUMBER_OF_TOMOSYNTHESIS_SOURCE_IMAGES,
+            VR::IS,
+            "19",
+        );
+        dcm
+    }
+
+    #[test]
+    fn fuji_s_view_without_series_description_is_synth_across_models() {
+        for model in ["FDR-4000AWS", "FDR-3000AWS", "another Fujifilm model", ""] {
+            let dcm = fuji_s_view_header(model);
+            let kind = extract_mammogram_type(&dcm, false).unwrap();
+            assert_eq!(kind, MammogramType::Synth, "model={model}");
+            assert_eq!(extract_dbt_object_kind(&dcm, kind), DbtObjectKind::None);
+        }
+        let mut dcm = fuji_s_view_header("FDR-4000AWS");
+        put_str(
+            &mut dcm,
+            super::super::tags::MANUFACTURER,
+            VR::LO,
+            " fujifilm ",
+        );
+        put_str(&mut dcm, TOMO_CLASS, VR::CS, "tomosynthesis");
+        assert_eq!(
+            extract_mammogram_type(&dcm, false).unwrap(),
+            MammogramType::Synth
+        );
+    }
+
+    #[test]
+    fn fuji_s_view_requires_combined_vendor_and_2d_tomo_evidence() {
+        use super::super::tags::{MANUFACTURER, SOP_CLASS_UID};
+        for tag in [
+            MANUFACTURER,
+            SOP_CLASS_UID,
+            TOMO_CLASS,
+            NUMBER_OF_TOMOSYNTHESIS_SOURCE_IMAGES,
+        ] {
+            let mut dcm = fuji_s_view_header("FDR-4000AWS");
+            dcm.remove_element(tag);
+            assert_eq!(
+                extract_mammogram_type(&dcm, false).unwrap(),
+                MammogramType::Ffdm,
+                "missing {tag}"
+            );
+        }
+        for (tag, vr, value) in [
+            (MANUFACTURER, VR::LO, "Other vendor"),
+            (
+                SOP_CLASS_UID,
+                VR::UI,
+                uids::DIGITAL_MAMMOGRAPHY_X_RAY_IMAGE_STORAGE_FOR_PROCESSING,
+            ),
+            (
+                SOP_CLASS_UID,
+                VR::UI,
+                uids::BREAST_TOMOSYNTHESIS_IMAGE_STORAGE,
+            ),
+            (NUMBER_OF_TOMOSYNTHESIS_SOURCE_IMAGES, VR::IS, "1"),
+            (TOMO_CLASS, VR::CS, "MOTION"),
+            (VOLUMETRIC_PROPERTIES, VR::CS, "VOLUME"),
+            (CONCATENATION_UID, VR::UI, "1.2.3"),
+        ] {
+            let mut dcm = fuji_s_view_header("FDR-4000AWS");
+            put_str(&mut dcm, tag, vr, value);
+            assert_ne!(
+                extract_mammogram_type(&dcm, false).unwrap(),
+                MammogramType::Synth,
+                "{tag}={value}"
+            );
+        }
+        for image_type in [
+            "ORIGINAL|PRIMARY",
+            "DERIVED|SECONDARY",
+            "DERIVED|PRIMARY|POST_CONTRAST",
+            "DERIVED|PRIMARY|TOMO_PROJ",
+            "DERIVED|PRIMARY||POST_CONTRAST",
+        ] {
+            let mut dcm = fuji_s_view_header("FDR-4000AWS");
+            let image_type = create_test_dicom(image_type, "MG");
+            dcm.put(image_type.element(IMAGE_TYPE).unwrap().clone());
+            assert_ne!(
+                extract_mammogram_type(&dcm, false).unwrap(),
+                MammogramType::Synth
+            );
+        }
+    }
+
+    #[test]
+    fn fuji_s_view_fallback_preserves_explicit_volume_slice_and_sfm_classification() {
+        let mut dcm = fuji_s_view_header("FDR-4000AWS");
+        put_frames(&mut dcm, "80");
+        let kind = extract_mammogram_type(&dcm, false).unwrap();
+        assert_eq!(kind, MammogramType::Tomo);
+        assert_eq!(extract_dbt_object_kind(&dcm, kind), DbtObjectKind::Volume);
+        put_frames(&mut dcm, "1");
+        let image_type = create_test_dicom("DERIVED|PRIMARY|TOMO", "MG");
+        dcm.put(image_type.element(IMAGE_TYPE).unwrap().clone());
+        let kind = extract_mammogram_type(&dcm, false).unwrap();
+        assert_eq!(kind, MammogramType::Tomo);
+        assert_eq!(extract_dbt_object_kind(&dcm, kind), DbtObjectKind::Slice);
+        assert_eq!(
+            extract_mammogram_type(&fuji_s_view_header("FDR-4000AWS"), true).unwrap(),
+            MammogramType::Sfm
         );
     }
 

@@ -750,3 +750,46 @@ class TestFilterConfig:
 
         assert isinstance(result, dict)
         assert len(result) == 4
+
+
+@pytest.mark.parametrize("model", ["FDR-4000AWS", "FDR-3000AWS", "another Fujifilm model"])
+def test_fujifilm_s_view_classification_and_selection(tmp_path, mammogram_dicom_factory, model):
+    """S-View+ headers must not compete with acquired FFDM by SOP UID."""
+    records = []
+    for suffix, derived in [("1", True), ("2", False)]:
+        ds = mammogram_dicom_factory(
+            mammogram_type="FFDM",
+            laterality="R",
+            view_position="MLO",
+            study_instance_uid="1.2.826.0.1.3680043.9.7777.1000",
+            series_instance_uid=f"1.2.826.0.1.3680043.9.7777.20{suffix}",
+            sop_instance_uid=f"1.2.826.0.1.3680043.9.7777.{suffix}",
+        )
+        ds.Manufacturer = "FUJIFILM Corporation"
+        ds.ManufacturerModelName = model
+        ds.SeriesDescription = ""
+        ds.ImageType = [
+            "DERIVED" if derived else "ORIGINAL",
+            "PRIMARY",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "50000",
+        ]
+        if derived:
+            ds.TomoClass = "TOMOSYNTHESIS"
+            ds.NumberOfTomosynthesisSourceImages = 19
+        path = tmp_path / f"{suffix}.dcm"
+        ds.save_as(path, enforce_file_format=True)
+        record = MammogramRecord.from_file(str(path))
+        assert record.metadata.mammogram_type == (
+            MammogramType.SYNTH if derived else MammogramType.FFDM
+        )
+        records.append(record)
+    for order in [records, list(reversed(records))]:
+        chosen = [record for record in get_preferred_views(order).values() if record is not None]
+        assert len(chosen) == 1
+        assert chosen[0].sop_instance_uid == records[1].sop_instance_uid
