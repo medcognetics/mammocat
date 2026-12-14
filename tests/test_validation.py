@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from typing import Any, cast
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import pydicom
 import pytest
@@ -181,7 +181,12 @@ def test_validate_directory_reports_standard_view_coverage(tmp_path: Path) -> No
     assert all(view["selected"] for view in report["directory"]["selected_views"].values())
 
 
-def test_validate_directory_accepts_zip_archive(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("compression", "folder"), [(ZIP_STORED, "nested"), (ZIP_DEFLATED, "étude")]
+)
+def test_validate_directory_accepts_zip_archive(
+    tmp_path: Path, compression: int, folder: str
+) -> None:
     dicom_paths = []
     for laterality, view_position in [("L", "MLO"), ("R", "MLO"), ("L", "CC"), ("R", "CC")]:
         dicom_paths.append(
@@ -192,9 +197,9 @@ def test_validate_directory_accepts_zip_archive(tmp_path: Path) -> None:
             )
         )
     zip_path = tmp_path / "dicoms.zip"
-    with ZipFile(zip_path, "w") as archive:
+    with ZipFile(zip_path, "w", compression=compression) as archive:
         for dicom_path in dicom_paths:
-            archive.write(dicom_path, arcname=f"nested/{dicom_path.name}")
+            archive.write(dicom_path, arcname=f"{folder}/{dicom_path.name}")
         archive.writestr("notes.txt", "not a dicom")
 
     report = validate_directory(zip_path)
@@ -203,7 +208,20 @@ def test_validate_directory_accepts_zip_archive(tmp_path: Path) -> None:
     assert report["summary"]["source_type"] == "zip"
     assert report["summary"]["file_count"] == 4
     assert report["directory"]["missing_views"] == []
-    assert all("dicoms.zip::nested/" in file["file"]["path"] for file in report["files"])
+    assert all(f"dicoms.zip::{folder}/" in file["file"]["path"] for file in report["files"])
+
+
+def test_zip_rejects_colliding_decoded_dicom_paths(tmp_path: Path) -> None:
+    zip_path = tmp_path / "views.zip"
+    with ZipFile(zip_path, "w") as archive:
+        for name, side in [("xx.dcm", "L"), ("y.dcm", "R")]:
+            archive.write(create_validation_dicom(tmp_path / name, laterality=side), name)
+
+    # Keep the UTF-8 flag clear in both headers. ZIP 9 decodes both names as é.dcm.
+    data = zip_path.read_bytes()
+    zip_path.write_bytes(data.replace(b"xx.dcm", b"\xc3\xa9.dcm").replace(b"y.dcm", b"\x82.dcm"))
+    with pytest.raises(RuntimeError, match="ambiguous DICOM entry path"):
+        validate_directory(zip_path)
 
 
 def test_validate_directory_accepts_filter_and_preference(tmp_path: Path) -> None:

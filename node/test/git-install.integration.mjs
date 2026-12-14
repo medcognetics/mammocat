@@ -47,12 +47,10 @@ test("repository root defines the source-build npm package", async () => {
     rootPackage.overrides["@inquirer/prompts"],
     nodeCompatiblePromptsVersion,
   )
-  assert.equal(
-    rootPackageLock.packages[
-      "node_modules/@napi-rs/cli/node_modules/@inquirer/prompts"
-    ].version,
-    nodeCompatiblePromptsVersion,
-  )
+  const prompts =
+    rootPackageLock.packages["node_modules/@napi-rs/cli/node_modules/@inquirer/prompts"] ??
+    rootPackageLock.packages["node_modules/@inquirer/prompts"]
+  assert.equal(prompts.version, nodeCompatiblePromptsVersion)
   assert.deepEqual(rootPackage.engines, nodePackage.engines)
   assert.equal(rootPackage.engines.node, minimumNodeVersion)
   assert.equal(rootPackageLock.packages[""].engines.node, minimumNodeVersion)
@@ -61,6 +59,16 @@ test("repository root defines the source-build npm package", async () => {
 
   const nodeCargoToml = await readFile(join(repositoryRoot, "node/Cargo.toml"), "utf8")
   assert.match(nodeCargoToml, new RegExp(`^rust-version = "${minimumRustVersion}"$`, "m"))
+})
+
+test("both build trees use the Node 22 compatible lzma version", async () => {
+  for (const directory of [repositoryRoot, join(repositoryRoot, "node")]) {
+    const lock = await readJson(join(directory, "package-lock.json"))
+    const versions = Object.entries(lock.packages)
+      .filter(([path]) => path.endsWith("node_modules/@napi-rs/lzma"))
+      .map(([, pkg]) => pkg.version)
+    assert.deepEqual([...new Set(versions)], ["1.4.5"])
+  }
 })
 
 test("commit-pinned Git dependency builds and survives npm ci", async (t) => {

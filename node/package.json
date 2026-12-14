@@ -21,9 +21,12 @@
     "pack:dry-run": "napi artifacts --output-dir . --npm-dir npm && npm pack --dry-run && npm pack --dry-run ./npm/linux-x64-gnu"
   },
   "devDependencies": {
-    "@napi-rs/cli": "3.7.2",
-    "@types/node": "26.1.0",
+    "@napi-rs/cli": "3.7.4",
+    "@types/node": "26.6.12",
     "typescript": "6.0.3"
+  },
+  "overrides": {
+    "@napi-rs/lzma": "1.4.5"
   },
   "optionalDependencies": {
     "@medcognetics/mammocat-darwin-arm64": "0.3.0",

@@ -14,9 +14,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-RUSTUP_VERSION = "1.29.0"
+RUSTUP_VERSION = "1.29.3"
 RUSTUP_TARGET = "x86_64-unknown-linux-gnu"
-RUSTUP_INIT_SHA256 = "4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10"
+RUSTUP_INIT_SHA256 = "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
 RUSTUP_INIT_URL = (
     f"https://static.rust-lang.org/rustup/archive/{RUSTUP_VERSION}/{RUSTUP_TARGET}/rustup-init"
 )

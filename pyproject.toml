@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.0,<2.0", "pip==26.2"]
+requires = ["maturin>=1.0,<2.0", "pip==26.3.1"]
 build-backend = "maturin"
 
 [project]
@@ -7,11 +7,10 @@ name = "mammocat"
 version = "0.3.0"
 description = "DICOM mammography metadata extraction library"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -21,16 +20,16 @@ dependencies = []
 
 [project.optional-dependencies]
 test = [
-    "pytest==9.1.1",
+    "pytest==9.2.0",
     "pytest-cov>=4.0",
     "pydicom==3.0.2",  # For test DICOM files
 ]
 dev = [
-    "pip==26.2",  # Required for maturin develop
+    "pip==26.3.1",  # Required for maturin develop
     "maturin>=1.0,<2.0",
     "ruff>=0.8.0",
     "basedpyright>=1.24.0",
-    "pytest==9.1.1",
+    "pytest==9.2.0",
     "pytest-cov>=4.0",
     "pydicom==3.0.2",
 ]
@@ -54,7 +53,7 @@ addopts = [
 ]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 src = ["python", "tests"]
 
@@ -107,7 +106,7 @@ line-ending = "auto"
 [tool.basedpyright]
 include = ["python", "scripts", "tests"]
 exclude = ["**/__pycache__"]
-pythonVersion = "3.10"
+pythonVersion = "3.11"
 pythonPlatform = "All"
 typeCheckingMode = "basic"
 reportMissingImports = true

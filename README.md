@@ -26,7 +26,7 @@ A Rust library and CLI tool for extracting mammography metadata from DICOM files
 ### From Source
 
 Mammocat supports Rust 1.88 or newer and pins normal development builds to Rust
-1.97.1 through `rust-toolchain.toml`. Python bindings require Python 3.10 or newer.
+1.100.1 through `rust-toolchain.toml`. Python bindings require Python 3.11 or newer.
 Node bindings require Node.js 22 or newer.
 
 ```bash
@@ -569,10 +569,13 @@ mammocat/
 - **regex** (1.10): Pattern matching
 - **serde/serde_json** (1.0): Report serialization. These dependencies are always built;
   the `json` feature enables serialization for feature-gated metadata and selection types.
-- **zip** (2.4.2): ZIP archive validation
-- **uuid** (1.23.3): DICOM UID generation during DBT conversion
-- **pyo3** (0.22, optional): Python bindings enabled by the `python` feature
-- **napi/napi-derive** (3.10.3/3.5.9, Node package): NAPI-RS bindings
+- **zip** (9.7.3): ZIP archive validation. The Rust error variant
+  `ValidationRuntimeError::ReadZip` now contains a zip 9 error. Invalid entry
+  names that fail decoding produce this error. Validation also returns this
+  error if two DICOM entries resolve to the same report path.
+- **uuid** (1.26.1): DICOM UID generation during DBT conversion
+- **pyo3** (0.29.3, optional): Python bindings enabled by the `python` feature
+- **napi/napi-derive** (3.17.0/3.8.0, Node package): NAPI-RS bindings
 - **chrono**: UTC audit timestamps
 - **indicatif**: stderr progress reporting for `mammofill`
 
@@ -634,7 +637,7 @@ Current test coverage includes Rust unit/integration tests and Python tests cove
 
 GitHub Actions uses five workflows:
 
-- `CI` runs Python 3.10 and the full Python 3.14/Rust/Node gate on pull requests to
+- `CI` runs Python 3.11 and the full Python 3.14/Rust/Node gate on pull requests to
   `master`, pushes to `master`, and manual dispatches on GitHub-hosted `ubuntu-24.04`
   runners without dependency caches.
 - `Production Build` verifies release Rust binaries, a wheel installed into an isolated

@@ -18,7 +18,7 @@
     "prepare": "npm run build"
   },
   "devDependencies": {
-    "@napi-rs/cli": "3.7.2"
+    "@napi-rs/cli": "3.7.4"
   },
   "engines": {
     "node": ">=22"
