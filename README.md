@@ -570,9 +570,10 @@ mammocat/
 - **serde/serde_json** (1.0): Report serialization. These dependencies are always built;
   the `json` feature enables serialization for feature-gated metadata and selection types.
 - **zip** (9.7.3): ZIP archive validation. The Rust error variant
-  `ValidationRuntimeError::ReadZip` now contains a zip 9 error. Invalid entry
-  names that fail decoding produce this error. Validation also returns this
-  error if two DICOM entries resolve to the same report path.
+  `ValidationRuntimeError::ReadZip` now contains a zip 9 error.
+  Validation rejects invalid names marked as UTF-8 and duplicate entry names
+  after the ZIP reader applies Unicode path overrides. These checks include
+  non-DICOM entries. DICOM entries must also have distinct decoded report paths.
 - **uuid** (1.26.1): DICOM UID generation during DBT conversion
 - **pyo3** (0.29.3, optional): Python bindings enabled by the `python` feature
 - **napi/napi-derive** (3.17.0/3.8.0, Node package): NAPI-RS bindings

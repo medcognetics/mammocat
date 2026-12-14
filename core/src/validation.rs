@@ -870,6 +870,13 @@ fn validate_zip_path(
             path: path.to_path_buf(),
             source,
         })?;
+    // ZIP 9 applies Unicode path overrides before indexing and hides duplicate keys.
+    if archive.has_duplicate_names() {
+        return Err(ValidationRuntimeError::ReadZip {
+            path: path.to_path_buf(),
+            source: zip::result::ZipError::InvalidArchive("duplicate ZIP entry name".into()),
+        });
+    }
     let mut entries = Vec::new();
     for index in 0..archive.len() {
         let mut entry =
@@ -879,6 +886,17 @@ fn validate_zip_path(
                     path: path.to_path_buf(),
                     source,
                 })?;
+        // ZIP general-purpose bit 11 requires UTF-8. name() otherwise falls back to CP437.
+        const UTF8_FLAG: u16 = 1 << 11;
+        if entry.flags().as_u16() & UTF8_FLAG != 0 && std::str::from_utf8(entry.name_raw()).is_err()
+        {
+            return Err(ValidationRuntimeError::ReadZip {
+                path: path.to_path_buf(),
+                source: zip::result::ZipError::InvalidArchive(
+                    "invalid UTF-8 ZIP entry name".into(),
+                ),
+            });
+        }
         if entry.is_dir() {
             continue;
         }

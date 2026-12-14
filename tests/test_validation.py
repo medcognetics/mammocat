@@ -1,8 +1,10 @@
 """Tests for mammocat validation bindings."""
 
 from pathlib import Path
+from struct import pack
 from typing import Any, cast
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+from zlib import crc32
 
 import pydicom
 import pytest
@@ -209,6 +211,43 @@ def test_validate_directory_accepts_zip_archive(
     assert report["summary"]["file_count"] == 4
     assert report["directory"]["missing_views"] == []
     assert all(f"dicoms.zip::{folder}/" in file["file"]["path"] for file in report["files"])
+
+
+def test_zip_preserves_distinct_unicode_path_overrides(tmp_path: Path) -> None:
+    zip_path = tmp_path / "views.zip"
+    with ZipFile(zip_path, "w") as archive:
+        for name, side in [("a.dcm", "L"), ("b.dcm", "R")]:
+            entry = ZipInfo(name)
+            # Info-ZIP Unicode Path fields refer to the final legacy header name.
+            path = f"{side}.dcm".encode()
+            entry.extra = pack("<HHBI", 0x7075, 5 + len(path), 1, crc32(b"a.dcm")) + path
+            archive.writestr(
+                entry, create_validation_dicom(tmp_path / name, laterality=side).read_bytes()
+            )
+    zip_path.write_bytes(zip_path.read_bytes().replace(b"b.dcm", b"a.dcm"))
+    report = validate_directory(zip_path)
+    assert [file["file"]["path"].split("::")[-1] for file in report["files"]] == ["L.dcm", "R.dcm"]
+
+
+def test_zip_rejects_invalid_declared_utf8(tmp_path: Path) -> None:
+    zip_path = tmp_path / "views.zip"
+    with ZipFile(zip_path, "w") as archive:
+        archive.write(create_validation_dicom(tmp_path / "view.dcm"), "é.dcm")
+    zip_path.write_bytes(zip_path.read_bytes().replace("é.dcm".encode(), b"\xffx.dcm"))
+    with pytest.raises(RuntimeError, match="invalid UTF-8 ZIP entry name"):
+        validate_directory(zip_path)
+
+
+def test_zip_rejects_duplicate_raw_names_with_different_encoding_flags(tmp_path: Path) -> None:
+    zip_path = tmp_path / "views.zip"
+    with ZipFile(zip_path, "w") as archive:
+        for name, side in [("xx.dcm", "L"), ("é.dcm", "R")]:
+            archive.write(create_validation_dicom(tmp_path / name, laterality=side), name)
+
+    # Give both entries the same raw name while only the second has the UTF-8 flag.
+    zip_path.write_bytes(zip_path.read_bytes().replace(b"xx.dcm", "é.dcm".encode()))
+    with pytest.raises(RuntimeError, match="duplicate ZIP entry name"):
+        validate_directory(zip_path)
 
 
 def test_zip_rejects_colliding_decoded_dicom_paths(tmp_path: Path) -> None:
