@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +21,9 @@ from scripts.ci.reporting import (
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORT_DIRECTORY = ROOT / "reports" / "security"
-NPM_VERSION = "12.0.1"
+NPM_VERSION = "12.2.3"
 PIP_AUDIT_VERSION = "2.10.1"
-ZIZMOR_VERSION = "1.29.0"
+ZIZMOR_VERSION = "1.33.1"
 AUDITED_GROUPS = {
     "python": ["build-system", "dev", "test"],
     "npm": ["prod", "dev", "optional", "peer"],
@@ -366,7 +366,7 @@ def main() -> int:
     database_revision, database_error = advisory_database_revision()
     metadata = {
         "advisory_source": "https://github.com/RustSec/advisory-db",
-        "audited_at": datetime.now(timezone.utc).isoformat(),
+        "audited_at": datetime.now(UTC).isoformat(),
         "audited_lockfiles": [
             "Cargo.lock",
             "uv.lock",

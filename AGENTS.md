@@ -94,15 +94,15 @@ make deprecation-report
 
 ### Continuous Integration
 
-- Normal Rust development and CI use Rust 1.97.1 from `rust-toolchain.toml`; Rust 1.88 is
+- Normal Rust development and CI use Rust 1.100.1 from `rust-toolchain.toml`; Rust 1.88 is
   the workspace MSRV and is checked weekly.
-- Python support starts at 3.10. CI tests 3.10 and 3.14 with PyO3 0.29.
-- Node support starts at 22. CI tests Node 22.23.0 and 26.5.0, plus all four native targets.
+- Python support starts at 3.11. CI tests 3.11 and 3.14 with PyO3 0.29.
+- Node support starts at 22. CI tests Node 22.24.0 and 26.15.0, plus all four native targets.
 - This repository is public. Every job uses a literal GitHub-hosted runner label, such as
   `ubuntu-24.04`, or a matrix of such labels. Do not use self-hosted runners or runner
   expressions: a fork pull request runs its own copy of the workflow and can change any
   `runs-on` value. Self-hosted runners must not serve public repositories.
-- Linux workflows bootstrap checksum-verified Rustup 1.29.0 when the runner image does not
+- Linux workflows bootstrap checksum-verified Rustup 1.29.3 when the runner image does not
   already provide `rustup`.
 - Linux workflows do not transfer GitHub Actions caches. Their frozen uv setup installs
   dependencies without building the project; later explicit binding and production-build steps
@@ -316,7 +316,7 @@ The codebase follows a clear separation of concerns:
 - Root `package.json` and `package-lock.json` make the repository installable as `@medcognetics/mammocat` from an exact npm Git dependency.
 - The root `prepare` script builds the NAPI addon from `node/` with access to the Cargo workspace and `core/` path dependency.
 - The installed Git package contains `node/index.js`, `node/index.d.ts`, and the local host `.node` file. It does not declare the unpublished optional platform packages used by the publish-oriented `node/` package.
-- Keep the root and `node/` `@napi-rs/cli` versions aligned because both regenerate the committed loader. The root override pins `@inquirer/prompts` 7.10.1 because the prompt version declared by NAPI CLI 3.7.2 requires Node 22.13 and would break engine-strict Git installs on the declared Node 22 floor. `make node-install` installs both locked dependency trees without running the root lifecycle; root package dry runs intentionally run `prepare` afterward.
+- Keep the root and `node/` `@napi-rs/cli` versions aligned because both regenerate the committed loader. The root override pins `@inquirer/prompts` 7.10.1 because the prompt version declared by NAPI CLI 3.7.4 requires Node 22.13 and would break engine-strict Git installs on the declared Node 22 floor. `make node-install` installs both locked dependency trees without running the root lifecycle; root package dry runs intentionally run `prepare` afterward.
 
 **`cli/`** - Command-line interface
 - `mod.rs`: Argument parsing with clap
@@ -473,7 +473,7 @@ After building, binaries are at:
 
 Use `rustfmt` and `clippy --all-features -- -D warnings` for Rust; keep Rust module,
 function, and test names in `snake_case`, and type names in `PascalCase`. Python targets
-3.10+, uses Ruff with 100-character lines and double quotes, and is type-checked with
+3.11+, uses Ruff with 100-character lines and double quotes, and is type-checked with
 `basedpyright`. Node targets 22+. Keep public Python exports and `_mammocat.pyi` stubs aligned
 with their PyO3 bindings.
 

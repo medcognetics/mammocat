@@ -37,7 +37,7 @@ def create_series(root: Path, volume_mib: int) -> Path:
     """Create sparse, synthetic single-frame inputs for one target volume size."""
     tests_dir = Path(__file__).resolve().parents[1] / "tests"
     sys.path.insert(0, str(tests_dir))
-    from conftest import create_old_format_dbt_slice  # noqa: I001, PLC0415  # pyright: ignore[reportMissingImports]
+    from conftest import create_old_format_dbt_slice  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
     frame_pixels = volume_mib * MIB // FRAME_COUNT // BYTES_PER_PIXEL
     dimension = math.isqrt(frame_pixels)

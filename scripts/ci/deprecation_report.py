@@ -9,7 +9,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ from scripts.ci.reporting import (
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORT_DIRECTORY = ROOT / "reports" / "deprecation"
-NPM_VERSION = "12.0.1"
+NPM_VERSION = "12.2.3"
 PACKAGE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+")
 MISSION_CRITICAL_FAMILIES = ["dicom-rs 0.10", "PyO3 0.29", "N-API 3.x"]
 CARGO_AUDIT_FINDING_EXIT_CODES = frozenset({1})
@@ -31,8 +31,8 @@ SUCCESSFUL_CARGO_AUDIT_EXIT_CODES = frozenset({0, *CARGO_AUDIT_FINDING_EXIT_CODE
 RUNTIME_POLICIES = (
     {
         "runtime": "Python",
-        "minimum": "3.10",
-        "end_of_life": "2026-10-31",
+        "minimum": "3.11",
+        "end_of_life": "2027-10-31",
         "source": "https://devguide.python.org/versions/",
     },
     {
@@ -386,7 +386,7 @@ def lifecycle_report(today: date) -> list[dict[str, str]]:
         {
             "runtime": "Rust",
             "minimum": "1.88",
-            "normal_toolchain": "1.97.1",
+            "normal_toolchain": "1.100.1",
             "status": "project-supported-msrv",
             "source": "rust-toolchain.toml and workspace Cargo.toml files",
         }
@@ -481,7 +481,7 @@ def main() -> int:
         npm_commands = []
     errors = [*rustsec_errors, *future_errors, *pypi_errors, *npm_errors]
     report = {
-        "audited_at": datetime.now(timezone.utc).isoformat(),
+        "audited_at": datetime.now(UTC).isoformat(),
         "commands": {
             "cargo_audit": cargo_audit_command,
             "cargo_future_incompat": future_command,
@@ -494,7 +494,7 @@ def main() -> int:
             "rustsec": rustsec,
         },
         "mission_critical_dependency_families": MISSION_CRITICAL_FAMILIES,
-        "runtime_lifecycle": lifecycle_report(datetime.now(timezone.utc).date()),
+        "runtime_lifecycle": lifecycle_report(datetime.now(UTC).date()),
     }
     write_json(REPORT_DIRECTORY / "report.json", report)
     (REPORT_DIRECTORY / "report.md").write_text(render_markdown(report), encoding="utf-8")

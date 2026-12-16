@@ -39,6 +39,7 @@ def _apply_mammogram_type(ds: Dataset, mammogram_type: str) -> None:
 
 def create_mammogram_dicom(
     mammogram_type: str = "FFDM",
+    *,
     laterality: str = "L",
     view_position: str = "MLO",
     rows: int = 2048,

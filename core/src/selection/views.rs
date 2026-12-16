@@ -506,11 +506,7 @@ fn apply_filters(records: &[MammogramRecord], config: &FilterConfig) -> Vec<Mamm
             }
 
             // Filter: Exclude lossy compressed images
-            if config.exclude_lossy_compressed && record.is_lossy_compressed {
-                return false;
-            }
-
-            true
+            !(config.exclude_lossy_compressed && record.is_lossy_compressed)
         })
         .cloned()
         .collect()
