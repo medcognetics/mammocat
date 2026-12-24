@@ -220,10 +220,75 @@ pub fn extract_view_modifiers(dcm: &InMemDicomObject) -> BTreeSet<MammographyVie
     extract_view_descriptor(dcm).modifiers
 }
 
+fn structured_view_candidates(value: &str) -> BTreeSet<ViewPosition> {
+    let exact = from_str(value, true);
+    if !exact.is_unknown() {
+        return BTreeSet::from([exact]);
+    }
+    let normalized = normalize_text(value);
+    let mut candidates: BTreeSet<_> = VIEW_CODE_DEFINITIONS
+        .iter()
+        .filter(|definition| contains_view_token(&normalized, definition.view.short_str()))
+        .map(|definition| definition.view)
+        .collect();
+    for token in normalized
+        .split_whitespace()
+        .chain(std::iter::once(normalized.as_str()))
+    {
+        let alias = compact_view_position_alias(token).or_else(|| {
+            ["left", "right", "l", "r"].into_iter().find_map(|prefix| {
+                token
+                    .strip_prefix(prefix)
+                    .and_then(compact_view_position_alias)
+            })
+        });
+        if let Some((Some(base), _)) = alias {
+            candidates.insert(base);
+        }
+    }
+    candidates
+}
+
+/// Only unambiguous structured fields can distinguish stack projections.
+/// Study and procedure descriptions can refer to several views or prior exams.
+pub(crate) fn structured_projection(dcm: &InMemDicomObject) -> Option<ViewPosition> {
+    let mut candidates = get_string_value(dcm, VIEW_POSITION_TAG)
+        .map(|value| structured_view_candidates(&value))
+        .unwrap_or_default();
+    if candidates.len() > 1 {
+        return None;
+    }
+    let mut private_meanings = BTreeSet::new();
+    if let Some(items) = dcm.element(VIEW_CODE_SEQUENCE).ok().and_then(|e| e.items()) {
+        for item in items {
+            let mut views = get_string_value(item, CODE_MEANING)
+                .map(|value| structured_view_candidates(&value))
+                .unwrap_or_default();
+            if let Some((coded, _)) = match_view_tuple(item) {
+                views.insert(coded);
+            } else if !element_is_empty(item, CODING_SCHEME_DESIGNATOR)
+                && !element_is_empty(item, CODE_VALUE)
+            {
+                // Check private meanings only after all independent projections.
+                if views.len() != 1 {
+                    return None;
+                }
+                private_meanings.extend(views);
+                continue;
+            }
+            candidates.extend(views);
+        }
+    }
+    if candidates.len() != 1 || !private_meanings.is_subset(&candidates) {
+        return None;
+    }
+    candidates.pop_first()
+}
+
 /// Check all structured views before resolving conflicts or falling back to descriptions.
 pub(super) fn has_specimen_view(dcm: &InMemDicomObject) -> bool {
     if get_string_value(dcm, VIEW_POSITION_TAG)
-        .is_some_and(|value| contains_view_token(&value.to_ascii_lowercase(), "specimen"))
+        .is_some_and(|value| structured_view_candidates(&value).contains(&ViewPosition::Specimen))
     {
         return true;
     }
@@ -231,11 +296,10 @@ pub(super) fn has_specimen_view(dcm: &InMemDicomObject) -> bool {
         .ok()
         .and_then(|e| e.items())
         .is_some_and(|items| {
-            let mut descriptor = MammographyViewDescriptor::default();
-            let mut conflict = false;
             items.iter().any(|item| {
-                parse_view_code_item(item, &mut descriptor, &mut conflict)
-                    .is_some_and(|candidate| candidate.view == ViewPosition::Specimen)
+                get_string_value(item, CODE_MEANING).is_some_and(|value| {
+                    structured_view_candidates(&value).contains(&ViewPosition::Specimen)
+                }) || match_view_tuple(item).is_some_and(|(view, _)| view == ViewPosition::Specimen)
             })
         })
 }

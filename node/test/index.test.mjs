@@ -500,7 +500,7 @@ test("stereo scouts retain metadata but cannot supply a preferred view", async (
   await writeFile(path, scout.bytes)
   assert.deepEqual(extractMetadata({ path }), extractMetadata(scout))
   assert.equal(extractMetadata(scout).laterality, "left")
-  const selection = selectPreferredViews([scout, { bytes: createMammogramBytes() }])
+  const selection = selectPreferredViews([scout, { bytes: createMammogramBytes({ sopInstanceUid: "1.2.3.4.2" }) }])
   assert.equal(selection.inputErrors.length, 1)
   assert.match(selection.inputErrors[0].message, /interventional/)
 })
@@ -517,6 +517,7 @@ test("batch selection withholds surviving slices of an aborted stack", () => {
   }))
   const result = selectPreferredViews(inputs)
   assert.equal(result.inputErrors.length, 3)
+  assert.ok(result.inputErrors.every(error => error.source === null))
   assert.equal(result.views.lmlo, null)
 })
 
@@ -524,10 +525,66 @@ test("tomo-first cannot restore blocked slices with contradictory 2D tokens", ()
   const inputs = [1, 2, 3].map(instance => ({
     bytes: createMammogramBytes({
       instance,
+      sopInstanceUid: `1.2.3.4.${instance}`,
       aborted: instance === 3,
       imageType: "DERIVED\\PRIMARY\\GENERATED_2D\\TOMO",
       seriesDescription: "TOMO LMLO",
     }),
   }))
   assert.equal(selectPreferredViews(inputs, { preferenceOrder: "tomo-first" }).views.lmlo, null)
+})
+
+test("a generated 2D suffix cannot override a TOMO slice marker", () => {
+  const inputs = [1, 2, 3].map(instance => ({
+    bytes: createMammogramBytes({
+      instance,
+      sopInstanceUid: `1.2.3.4.${instance}`,
+      aborted: instance === 3,
+      imageType: "DERIVED\\PRIMARY\\TOMO\\GENERATED_2D",
+      seriesDescription: "TOMO LMLO",
+    }),
+  }))
+  assert.equal(selectPreferredViews(inputs, { preferenceOrder: "tomo-first" }).views.lmlo, null)
+})
+
+test("an aborted concatenation member can lack the series UID", () => {
+  const inputs = [1, 2, 3].map(instance => ({
+    bytes: createMammogramBytes({
+      mammogramType: "TOMO",
+      seriesInstanceUid: instance === 3 ? "" : "1.2.3.4",
+      sopInstanceUid: `1.2.3.4.${instance}`,
+      concatenationUid: instance === 1 ? undefined : "1.2.3.5",
+      aborted: instance === 3,
+    }),
+  }))
+  assert.equal(selectPreferredViews(inputs, { preferenceOrder: "tomo-first" }).views.lmlo, null)
+})
+
+test("directory selection uses a rejected .ima endpoint only as evidence", async () => {
+  const directory = await tempDir()
+  for (const instance of [1, 2, 3]) {
+    await writeMammogramFile(directory, instance === 3 ? "endpoint.ima" : `${instance}.dcm`, {
+      instance,
+      sopInstanceUid: `1.2.3.4.${instance}`,
+      imageType: "DERIVED\\PRIMARY",
+      seriesDescription: "TOMO LMLO",
+      aborted: instance === 3,
+    })
+  }
+  const selection = selectPreferredViewsFromDirectory(directory)
+  assert.equal(selection.views.lmlo, null)
+  assert.equal(selection.inputErrors.length, 2)
+})
+
+test("generated 2D without a slice marker retains a preferred view", () => {
+  const inputs = [1, 2, 3].map(instance => ({
+    bytes: createMammogramBytes({
+      instance,
+      sopInstanceUid: `1.2.3.4.${instance}`,
+      aborted: instance === 3,
+      imageType: "DERIVED\\PRIMARY\\GENERATED_2D",
+      seriesDescription: "TOMO LMLO",
+    }),
+  }))
+  assert.ok(selectPreferredViews(inputs, { preferenceOrder: "tomo-first" }).views.lmlo)
 })

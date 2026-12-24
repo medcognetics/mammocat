@@ -68,6 +68,7 @@ export function createMammogramBytes(options = {}) {
     element(0x0020, 0x000e, "UI", seriesInstanceUid),
     ...(options.instance ? [element(0x0020, 0x0013, "IS", String(options.instance))] : []),
     element(0x0020, 0x0062, "CS", laterality),
+    ...(options.concatenationUid ? [element(0x0020, 0x9161, "UI", options.concatenationUid)] : []),
     patientOrientation == null
       ? new Uint8Array()
       : element(

@@ -15,7 +15,7 @@ use dicom_object::{open_file, FileDicomObject, FileMetaTable, InMemDicomObject, 
 
 use crate::api::{MammogramExtractor, MammogramMetadata};
 use crate::completion::{plan_completion, CompletionOptions};
-use crate::dicom_files::collect_dicom_files;
+
 use crate::extraction::tags::{
     get_string_value, BITS_ALLOCATED, BITS_STORED, COLUMNS, DICOM_MAGIC_BYTES, HIGH_BIT,
     IMAGER_PIXEL_SPACING, IMAGE_LATERALITY, IMAGE_TYPE, LOSSY_IMAGE_COMPRESSION,
@@ -840,10 +840,12 @@ pub fn validate_directory_path(
         return validate_zip_path(path, options);
     }
 
-    let dicom_files =
-        collect_dicom_files(path).map_err(|source| ValidationRuntimeError::ReadDirectory {
-            path: path.to_path_buf(),
-            source,
+    let (batch, dicom_files) =
+        crate::dbt::SelectionBatch::directory(path, false).map_err(|source| {
+            ValidationRuntimeError::ReadDirectory {
+                path: path.to_path_buf(),
+                source,
+            }
         })?;
     let outcomes = dicom_files
         .into_iter()
@@ -855,6 +857,7 @@ pub fn validate_directory_path(
         "directory",
         options,
         outcomes,
+        batch,
     ))
 }
 
@@ -879,6 +882,7 @@ fn validate_zip_path(
         });
     }
     let mut entries = Vec::new();
+    let mut batch = crate::dbt::SelectionBatch::default();
     for index in 0..archive.len() {
         let mut entry =
             archive
@@ -914,10 +918,6 @@ fn validate_zip_path(
             entries.push(ZipDicomEntry { index, entry_name });
             continue;
         }
-        if Path::new(&entry_name).extension().is_some() {
-            continue;
-        }
-
         let mut header = [0_u8; 132];
         match entry.read_exact(&mut header) {
             Ok(()) if has_dicom_magic(&header) => entries.push(ZipDicomEntry { index, entry_name }),
@@ -954,6 +954,28 @@ fn validate_zip_path(
                     path: path.to_path_buf(),
                     source,
                 })?;
+        let source_path = zip_entry_path(path, &entry.entry_name);
+        let name = Path::new(&entry.entry_name);
+        if name.extension().is_some() && !has_dicom_extension(name) {
+            let dcm = dicom_object::OpenFileOptions::new()
+                .read_until(dicom_dictionary_std::tags::PIXEL_DATA)
+                .from_reader(&mut zip_entry)
+                .map_err(|error| ValidationRuntimeError::ReadZipEntry {
+                    path: path.to_path_buf(),
+                    entry: entry.entry_name.clone(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                })?;
+            // ZIP checks integrity at EOF. Do not retain the pixel payload.
+            std::io::copy(&mut zip_entry, &mut std::io::sink()).map_err(|source| {
+                ValidationRuntimeError::ReadZipEntry {
+                    path: path.to_path_buf(),
+                    entry: entry.entry_name.clone(),
+                    source,
+                }
+            })?;
+            let _ = batch.add(source_path, &dcm);
+            continue;
+        }
         let mut bytes = Vec::new();
         zip_entry.read_to_end(&mut bytes).map_err(|source| {
             ValidationRuntimeError::ReadZipEntry {
@@ -962,7 +984,6 @@ fn validate_zip_path(
                 source,
             }
         })?;
-        let source_path = zip_entry_path(path, &entry.entry_name);
         outcomes.push(validate_dicom_bytes_with_record(
             source_path,
             &bytes,
@@ -970,7 +991,9 @@ fn validate_zip_path(
         ));
     }
 
-    Ok(validate_file_collection(path, "zip", options, outcomes))
+    Ok(validate_file_collection(
+        path, "zip", options, outcomes, batch,
+    ))
 }
 
 struct ZipDicomEntry {
@@ -983,6 +1006,7 @@ fn validate_file_collection(
     source_type: &str,
     options: &ValidationOptions,
     mut outcomes: Vec<FileValidationOutcome>,
+    mut batch: crate::dbt::SelectionBatch,
 ) -> ValidationReport {
     let mut report = ValidationReport::new(path, source_type, options.profile, outcomes.len());
 
@@ -1003,12 +1027,11 @@ fn validate_file_collection(
         return report;
     }
 
-    let batch = crate::dbt::SelectionBatch {
-        infos: outcomes
+    batch.infos.extend(
+        outcomes
             .iter_mut()
-            .filter_map(|outcome| outcome.info.take())
-            .collect(),
-    };
+            .filter_map(|outcome| outcome.info.take()),
+    );
     let blocked = batch.blocked_paths();
     for outcome in &mut outcomes {
         if let Some(record) = outcome.record.take_if(|r| blocked.contains(&r.file_path)) {
@@ -1176,12 +1199,18 @@ fn apply_refined_record_to_file_report(
 }
 
 fn reset_selection_eligibility(report: &mut FileValidationReport) {
-    report
-        .warnings
-        .retain(|message| message.code != "selection_filter_warning");
-    report
-        .checks
-        .retain(|check| check.name != "Selection eligibility");
+    report.warnings.retain(|message| {
+        !matches!(
+            message.code.as_str(),
+            "selection_filter_warning" | "selection_ranking_warning"
+        )
+    });
+    report.checks.retain(|check| {
+        !matches!(
+            check.name.as_str(),
+            "Selection eligibility" | "Selection ranking"
+        )
+    });
     report.selection = SelectionEligibilityReport {
         eligible: false,
         ..SelectionEligibilityReport::default()
@@ -1954,6 +1983,9 @@ fn validate_selection_eligibility(
             .selection
             .filtered_by
             .push("extraction_failed".to_string());
+        if let Some(reason) = exclusion {
+            report.selection.filtered_by.push(reason.to_string());
+        }
         return;
     };
 

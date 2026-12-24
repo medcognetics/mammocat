@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use dicom_object::{FileDicomObject, InMemDicomObject, OpenFileOptions};
 use mammocat_core::{
     assess_conventional_orientation as assess_core_conventional_orientation,
-    collect_dicom_files_recursively, get_preferred_views_filtered_with_study_mode_and_warnings,
-    DbtObjectKind, FilterConfig, Laterality, MammogramRecord as CoreMammogramRecord, MammogramType,
-    MammogramView, MammographyViewModifier, PreferenceOrder, StudySelectionMode,
+    get_preferred_views_filtered_with_study_mode_and_warnings, DbtObjectKind, FilterConfig,
+    Laterality, MammogramRecord as CoreMammogramRecord, MammogramType, MammogramView,
+    MammographyViewModifier, PreferenceOrder, StudySelectionMode,
     ViewFallbackPolicy as CoreViewFallbackPolicy, ViewModifierPolicy as CoreViewModifierPolicy,
     ViewPosition,
 };
@@ -237,7 +237,11 @@ pub fn select_preferred_views(
     inputs: Vec<DicomInput>,
     options: Option<SelectionOptions>,
 ) -> Result<Unknown<'static>> {
-    env.to_js_value(&select_preferred_views_dto(inputs, options)?)
+    env.to_js_value(&select_preferred_views_dto(
+        inputs,
+        options,
+        Default::default(),
+    )?)
 }
 
 #[napi(ts_return_type = "PreferredViewSelection")]
@@ -246,7 +250,8 @@ pub fn select_preferred_views_from_directory(
     path: String,
     options: Option<SelectionOptions>,
 ) -> Result<Unknown<'static>> {
-    let files = collect_dicom_files_recursively(&PathBuf::from(&path)).map_err(to_napi_io_error)?;
+    let (batch, files) = mammocat_core::dbt::SelectionBatch::directory(&PathBuf::from(&path), true)
+        .map_err(to_napi_io_error)?;
     let inputs = files
         .into_iter()
         .map(|file_path| DicomInput {
@@ -255,17 +260,17 @@ pub fn select_preferred_views_from_directory(
             filename: None,
         })
         .collect();
-    env.to_js_value(&select_preferred_views_dto(inputs, options)?)
+    env.to_js_value(&select_preferred_views_dto(inputs, options, batch)?)
 }
 
 fn select_preferred_views_dto(
     inputs: Vec<DicomInput>,
     options: Option<SelectionOptions>,
+    mut batch: mammocat_core::dbt::SelectionBatch,
 ) -> Result<PreferredViewSelection> {
     let mut records = Vec::new();
     let mut input_errors = Vec::new();
 
-    let mut batch = mammocat_core::dbt::SelectionBatch::default();
     for (index, input) in inputs.into_iter().enumerate() {
         let input_index = index as u32;
         let resolved_input = resolve_input(input)?;
@@ -299,7 +304,7 @@ fn select_preferred_views_dto(
         }
         input_errors.push(InputError {
             input_index: entry.input_index,
-            source: Some(entry.source.clone()),
+            source: (!entry.source.is_empty()).then(|| entry.source.clone()),
             code: "selection_error".into(),
             message: "incomplete DBT stack".into(),
         });
