@@ -649,6 +649,7 @@ impl ValidationReport {
 }
 
 struct FileValidationOutcome {
+    info: Option<crate::dbt::DicomFileInfo>,
     report: FileValidationReport,
     record: Option<MammogramRecord>,
 }
@@ -981,7 +982,7 @@ fn validate_file_collection(
     path: &Path,
     source_type: &str,
     options: &ValidationOptions,
-    outcomes: Vec<FileValidationOutcome>,
+    mut outcomes: Vec<FileValidationOutcome>,
 ) -> ValidationReport {
     let mut report = ValidationReport::new(path, source_type, options.profile, outcomes.len());
 
@@ -1002,6 +1003,25 @@ fn validate_file_collection(
         return report;
     }
 
+    let batch = crate::dbt::SelectionBatch {
+        infos: outcomes
+            .iter_mut()
+            .filter_map(|outcome| outcome.info.take())
+            .collect(),
+    };
+    let blocked = batch.blocked_paths();
+    for outcome in &mut outcomes {
+        if let Some(record) = outcome.record.take_if(|r| blocked.contains(&r.file_path)) {
+            reset_selection_eligibility(&mut outcome.report);
+            validate_selection_eligibility(
+                &mut outcome.report,
+                Some(&record.metadata),
+                &options.filter_config,
+                Some("incomplete_dbt_stack"),
+            );
+            outcome.report.finalize();
+        }
+    }
     let records_for_refinement: Vec<MammogramRecord> = outcomes
         .iter()
         .filter(|outcome| {
@@ -1188,6 +1208,7 @@ fn validate_file_with_record(path: &Path, options: &ValidationOptions) -> FileVa
         report.finalize();
         return FileValidationOutcome {
             report,
+            info: None,
             record: None,
         };
     }
@@ -1204,12 +1225,25 @@ fn validate_file_with_record(path: &Path, options: &ValidationOptions) -> FileVa
         Err(PixelDataProbeError::Unsupported(_)) => {
             validate_open_result_with_record(path.to_path_buf(), open_file(path), options, None)
         }
-        Err(PixelDataProbeError::InvalidPixelData(source)) => validate_open_result_with_record(
-            path.to_path_buf(),
-            Err(format!("PixelData probe failed: {source}")),
-            options,
-            None,
-        ),
+        Err(PixelDataProbeError::InvalidPixelData(source)) => {
+            let mut outcome = validate_open_result_with_record(
+                path.to_path_buf(),
+                Err(format!("PixelData probe failed: {source}")),
+                options,
+                None,
+            );
+            if let Ok(dcm) = OpenFileOptions::new()
+                .read_until(PIXEL_DATA_TAG)
+                .open_file(path)
+            {
+                outcome.info = Some(crate::dbt::validation_info(
+                    path,
+                    &dcm,
+                    crate::MammogramExtractor::extract_file(&dcm).ok().as_ref(),
+                ));
+            }
+            outcome
+        }
     }
 }
 
@@ -1218,13 +1252,25 @@ fn validate_dicom_bytes_with_record(
     bytes: &[u8],
     options: &ValidationOptions,
 ) -> FileValidationOutcome {
-    let cursor = Cursor::new(bytes);
-    validate_open_result_with_record(
-        source_path,
-        FileDicomObject::from_reader(cursor),
+    let mut outcome = validate_open_result_with_record(
+        source_path.clone(),
+        FileDicomObject::from_reader(Cursor::new(bytes)),
         options,
         None,
-    )
+    );
+    if outcome.info.is_none() {
+        if let Ok(dcm) = OpenFileOptions::new()
+            .read_until(PIXEL_DATA_TAG)
+            .from_reader(Cursor::new(bytes))
+        {
+            outcome.info = Some(crate::dbt::validation_info(
+                &source_path,
+                &dcm,
+                crate::MammogramExtractor::extract_file(&dcm).ok().as_ref(),
+            ));
+        }
+    }
+    outcome
 }
 
 fn validate_open_result_with_record<E>(
@@ -1249,6 +1295,7 @@ where
             report.finalize();
             return FileValidationOutcome {
                 report,
+                info: None,
                 record: None,
             };
         }
@@ -1266,6 +1313,11 @@ where
     );
     validate_canonical_completion(&mut report, &dcm);
     let metadata = validate_extraction(&mut report, &dcm, options.profile, allow_non_mg_modality);
+    let info = Some(crate::dbt::validation_info(
+        &source_path,
+        &dcm,
+        metadata.as_ref(),
+    ));
     let exclusion = crate::extraction::acquisition::exclusion(&dcm);
     let record = metadata.as_ref().and_then(|metadata| {
         MammogramRecord::from_dicom_with_metadata(source_path, &dcm, metadata.clone(), exclusion)
@@ -1279,7 +1331,11 @@ where
     );
 
     report.finalize();
-    FileValidationOutcome { report, record }
+    FileValidationOutcome {
+        report,
+        record,
+        info,
+    }
 }
 
 fn validate_canonical_completion(

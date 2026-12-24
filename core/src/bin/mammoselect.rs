@@ -267,8 +267,9 @@ fn main() {
 
     // Create records from files
     let mut records = Vec::new();
+    let mut batch = mammocat_core::dbt::SelectionBatch::default();
     for file_path in dicom_files {
-        match MammogramRecord::from_file(file_path.clone()) {
+        match batch.read_file(&file_path, file_path.clone()) {
             Ok(record) => {
                 info!("Processed: {}", file_path.display());
                 records.push(record);
@@ -279,6 +280,8 @@ fn main() {
         }
     }
 
+    let blocked = batch.blocked_paths();
+    records.retain(|r| !blocked.contains(&r.file_path));
     if records.is_empty() {
         eprintln!("Error: No valid mammogram files could be processed");
         process::exit(1);

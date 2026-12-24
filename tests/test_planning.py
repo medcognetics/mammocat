@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from pydicom import Dataset, dcmread
@@ -14,6 +15,7 @@ from mammocat import (
     MammogramRecord,
     plan_mammography_collection,
     validate_dicom,
+    validate_directory,
 )
 
 from .conftest import (
@@ -393,7 +395,9 @@ def test_coded_specimen_overrides_conventional_view(tmp_path: Path, scheme: str,
     assert plan_mammography_collection(tmp_path)["summary"]["views_selected"] == 0
 
 
-@pytest.mark.parametrize("view", ["SPECIMEN", "BREAST SPECIMEN", "SPECIMEN VIEW"])
+@pytest.mark.parametrize(
+    "view", ["SPECIMEN", "BREAST SPECIMEN", "SPECIMEN VIEW", "LSPECIMEN", "RIGHTSPECIMEN"]
+)
 def test_explicit_specimen_conflicts_with_mlo(tmp_path: Path, view: str) -> None:
     path = _write_ffdm(tmp_path / "conflict.dcm")
     ds = dcmread(path)
@@ -409,12 +413,15 @@ def test_explicit_specimen_conflicts_with_mlo(tmp_path: Path, view: str) -> None
 @pytest.mark.parametrize("sop", ["1.2.840.10008.5.1.4.1.1.13.1.3", "1.2.840.10008.5.1.4.1.1.1.2"])
 @pytest.mark.parametrize("model", ["TEST_MODEL", "FDR-3000AWS"])
 @pytest.mark.parametrize("last", [3, 4])
+@pytest.mark.parametrize("with_position", [True, False])
 def test_blocked_stack_does_not_supply_a_2d_view(
-    tmp_path: Path, model: str, sop: str, last: int
+    tmp_path: Path, model: str, sop: str, last: int, with_position: bool
 ) -> None:
     for index, path in enumerate(create_old_format_dbt_series(tmp_path, modality="MG")):
         ds = dcmread(path)
         ds.SOPClassUID = sop
+        if not with_position:
+            del ds.ImagePositionPatient
         ds.InstanceNumber = [1, 2, last][index]
         ds.ImageType = ["DERIVED", "PRIMARY"]
         ds.ManufacturerModelName = model
@@ -487,6 +494,209 @@ def test_keep_structured_mip_sibling(tmp_path: Path) -> None:
         source.ReferencedSOPClassUID = ds.SOPClassUID
         ds.SourceImageSequence = [source]
         if name == "aborted":
+            ds.ExposureStatus = "ABORTED"
+        ds.save_as(path, enforce_file_format=True)
+    assert plan_mammography_collection(tmp_path)["summary"]["views_selected"] == 1
+
+
+@pytest.mark.parametrize(("view", "side"), [("CC", "L"), ("MLO", "R")])
+@pytest.mark.parametrize("suffix", ["dcm", "ima"])
+def test_independent_projection_survives_aborted_sibling(
+    tmp_path: Path, view: str, side: str, suffix: str
+) -> None:
+    for index in (1, 2):
+        path = _write_ffdm(tmp_path / f"view{index}.{suffix if index == 1 else 'dcm'}")
+        ds = dcmread(path)
+        ds.SeriesDescription = "Mammo with Tomo"
+        ds.InstanceNumber = index
+        ds.SOPInstanceUID = f"1.2.826.0.1.3680043.10.700.1.1.{index}"
+        ds.ImagePositionPatient = [0.0, 0.0, float(index)]
+        if index == 1:
+            ds.ExposureStatus = "ABORTED"
+        else:
+            ds.ViewPosition = view
+            ds.ImageLaterality = side
+            ds.ViewCodeSequence[0].CodeValue = "399162004" if view == "CC" else "399368009"
+            ds.ViewCodeSequence[0].CodeMeaning = (
+                "cranio-caudal" if view == "CC" else "medio-lateral oblique"
+            )
+        ds.save_as(path, enforce_file_format=True)
+    for dbt in (True, False):
+        assert (
+            plan_mammography_collection(tmp_path, include_dbt=dbt)["summary"]["views_selected"] == 1
+        )
+
+
+@pytest.mark.parametrize("description", ["C-View", "S-View+"])
+def test_named_synthetic_sibling_survives_aborted_exposure(
+    tmp_path: Path, description: str
+) -> None:
+    for index in (1, 2):
+        path = _write_synth(tmp_path / f"view{index}.dcm")
+        ds = dcmread(path)
+        ds.SOPInstanceUID = f"1.2.826.0.1.3680043.10.700.1.2.{index}"
+        ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.13.1.3"
+        ds.SeriesDescription = description
+        ds.ImageType = ["DERIVED", "PRIMARY"]
+        ds.InstanceNumber = index
+        if index == 1:
+            ds.ExposureStatus = "ABORTED"
+        ds.save_as(path, enforce_file_format=True)
+    for dbt in (True, False):
+        report = plan_mammography_collection(tmp_path, include_dbt=dbt)
+        assert report["summary"]["views_selected"] == 1
+        assert report["summary"]["dbt_composition_inputs"] == 0
+
+
+def test_raw_view_disagreement_prevents_composition(tmp_path: Path) -> None:
+    paths = create_old_format_dbt_series(tmp_path, modality="MG")
+    ds = dcmread(paths[0])
+    ds.ViewPosition = "CC"
+    ds.save_as(paths[0], enforce_file_format=True)
+    assert plan_mammography_collection(tmp_path)["summary"]["dbt_composition_inputs"] == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "frame",
+        "missing_type",
+        "conflict",
+        "independent",
+        "missing_text",
+        "no_order",
+        "volumetric",
+        "inferred",
+        "contradictory",
+        "named_stack",
+    ],
+)
+@pytest.mark.parametrize("dbt", [True, False])
+def test_mixed_blocked_series(tmp_path: Path, case: str, dbt: bool) -> None:
+    paths = create_old_format_dbt_series(tmp_path, modality="MG")
+    for index, path in enumerate(paths):
+        ds = dcmread(path)
+        ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.1.2"
+        ds.ImageType = ["DERIVED", "PRIMARY"]
+        if index == 2:
+            ds.ExposureStatus = "ABORTED"
+        if case == "missing_type":
+            del ds.ImageType
+            del ds.ImagePositionPatient
+        if case == "frame" and index == 0:
+            anatomy = Dataset()
+            anatomy.FrameLaterality = ds.ImageLaterality
+            del ds.ImageLaterality
+            group = Dataset()
+            group.FrameAnatomySequence = [anatomy]
+            ds.SharedFunctionalGroupsSequence = [group]
+        if case == "missing_text" and index == 1:
+            del ds.SeriesDescription
+        if case == "no_order" and index == 1:
+            del ds.ImagePositionPatient
+            del ds.InstanceNumber
+        if case == "inferred":
+            ds.SeriesDescription = "TOMO"
+            ds.PresentationIntentType = "FOR PRESENTATION"
+            ds.TomoClass = "TOMOSYNTHESIS"
+            ds.NumberOfTomosynthesisSourceImages = 19
+        if case == "contradictory":
+            ds.ImageType = ["DERIVED", "PRIMARY", "GENERATED_2D", "TOMO"]
+        if case == "named_stack":
+            ds.SeriesDescription = "TOMO LMLO + C-View"
+        if case == "volumetric":
+            ds.SeriesDescription = "TOMO + C-View"
+            ds.VolumetricProperties = "VOLUME"
+            ds.ConcatenationUID = "1.2.826.0.1.3680043.10.700.3"
+        if case == "conflict":
+            ds.SeriesDescription = "TOMO + C-View"
+            ds.ImageType = ["DERIVED", "PRIMARY", "TOMO"]
+        if case == "independent" and index == 0:
+            ds.ImageType = ["ORIGINAL", "PRIMARY"]
+            ds.SeriesDescription = "Routine"
+        ds.save_as(path, enforce_file_format=True)
+    report = plan_mammography_collection(tmp_path, include_dbt=dbt)
+    assert report["summary"]["views_selected"] == int(case == "independent")
+
+
+@pytest.mark.parametrize("case", ["equal", "signed_zero", "structured"])
+def test_repeat_or_structured_synthetic_image_is_independent(tmp_path: Path, case: str) -> None:
+    for index in (1, 2):
+        path = _write_ffdm(tmp_path / f"{index}.dcm")
+        ds = dcmread(path)
+        ds.SOPInstanceUID = f"1.2.826.0.1.3680043.10.700.1.1.{index}"
+        ds.InstanceNumber = index
+        ds.SeriesDescription = "Mammo with Tomo"
+        ds.ImageType = ["DERIVED", "PRIMARY"]
+        if index == 2:
+            ds.ExposureStatus = "ABORTED"
+        if case == "structured":
+            ds.TomoClass = "TOMOSYNTHESIS"
+            ds.NumberOfTomosynthesisSourceImages = 19
+        else:
+            ds.ImagePositionPatient = [
+                0.0,
+                0.0,
+                -0.0 if index == 1 and case == "signed_zero" else 0.0,
+            ]
+        ds.save_as(path, enforce_file_format=True)
+    assert plan_mammography_collection(tmp_path)["summary"]["views_selected"] == 1
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_batch_selection_blocks_surviving_slices(tmp_path: Path, truncated: bool) -> None:
+    for index, path in enumerate(create_old_format_dbt_series(tmp_path, modality="MG")):
+        ds = dcmread(path)
+        ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.1.2"
+        ds.ImageType = ["DERIVED", "PRIMARY"]
+        if index == 2:
+            ds.ExposureStatus = "ABORTED"
+        ds.save_as(path, enforce_file_format=True)
+    if truncated:
+        path.write_bytes(path.read_bytes()[:-4])
+    report = validate_directory(tmp_path)
+    assert any(w["code"] == "selection_filter_warning" for w in report["files"][0]["warnings"])
+    assert not any(view["selected"] for view in report["directory"]["selected_views"].values())
+    assert all(not entry["selection"]["eligible"] for entry in report["files"])
+    archive = tmp_path / "stack.zip"
+    with ZipFile(archive, "w") as output:
+        for source in tmp_path.glob("*.dcm"):
+            output.write(source, source.name)
+    assert all(not entry["selection"]["eligible"] for entry in validate_directory(archive)["files"])
+    result = _run_cli("mammoselect", str(tmp_path), "--format", "json", "--allowed-types", "ffdm")
+    assert result.returncode != 0
+    assert "No valid mammogram files" in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["TOMO_SCOUT", "TOMO_SCOUT_PLUS", "TOMO_SCOUT_MINUS"])
+def test_tomo_scout_alone_does_not_establish_a_stack(tmp_path: Path, mode: str) -> None:
+    for index in (1, 2):
+        path = _write_ffdm(tmp_path / f"{index}.dcm")
+        ds = dcmread(path)
+        ds.InstanceNumber = index
+        ds.ImageType = ["DERIVED", "PRIMARY"] + ([mode] if index == 2 else [])
+        ds.save_as(path, enforce_file_format=True)
+    assert plan_mammography_collection(tmp_path)["summary"]["views_selected"] == 1
+
+
+def test_unrelated_study_reuses_series_uid(tmp_path: Path) -> None:
+    for index in (1, 2):
+        ds = create_mammogram_dicom(mammogram_type="TOMO", rows=16, columns=16)
+        ds.StudyInstanceUID = f"1.2.826.0.1.3680043.10.700.{index}"
+        ds.SeriesInstanceUID = "1.2.826.0.1.3680043.10.700.4"
+        ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.13.1.3"
+        if index == 2:
+            ds.ExposureStatus = "ABORTED"
+        ds.save_as(tmp_path / f"{index}.dcm", enforce_file_format=True)
+    assert plan_mammography_collection(tmp_path)["summary"]["dbt_multiframe_volume_candidates"] == 1
+
+
+def test_non_dbt_series_does_not_require_mammography_sop(tmp_path: Path) -> None:
+    for index in (1, 2):
+        path = _write_ffdm(tmp_path / f"{index}.dcm")
+        ds = dcmread(path)
+        ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.1.1"
+        if index == 2:
             ds.ExposureStatus = "ABORTED"
         ds.save_as(path, enforce_file_format=True)
     assert plan_mammography_collection(tmp_path)["summary"]["views_selected"] == 1

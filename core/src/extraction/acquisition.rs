@@ -3,6 +3,13 @@ use super::tags::*;
 use dicom_dictionary_std::tags::{ACQUISITION_DEVICE_PROCESSING_CODE, EXPOSURE_STATUS, GRID};
 use dicom_object::InMemDicomObject;
 
+pub(crate) fn acquisition_mode(value: &str) -> &str {
+    value
+        .strip_suffix("_PLUS")
+        .or_else(|| value.strip_suffix("_MINUS"))
+        .unwrap_or(value)
+}
+
 pub(crate) fn exclusion(dcm: &InMemDicomObject) -> Option<&'static str> {
     let field = |tag| {
         get_string_value(dcm, tag)
@@ -16,10 +23,7 @@ pub(crate) fn exclusion(dcm: &InMemDicomObject) -> Option<&'static str> {
     let components = get_multi_string_value(dcm, IMAGE_TYPE).unwrap_or_default();
     for value in components.iter().flat_map(|s| s.split('\\')) {
         let value = value.trim().to_ascii_uppercase();
-        let mode = value
-            .strip_suffix("_PLUS")
-            .or_else(|| value.strip_suffix("_MINUS"))
-            .unwrap_or(&value);
+        let mode = acquisition_mode(&value);
         match mode {
             "SUBTRACTION" => return Some("contrast_subtraction"),
             "SPECIMEN" => return Some("specimen"),

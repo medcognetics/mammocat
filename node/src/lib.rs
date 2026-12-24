@@ -265,13 +265,18 @@ fn select_preferred_views_dto(
     let mut records = Vec::new();
     let mut input_errors = Vec::new();
 
+    let mut batch = mammocat_core::dbt::SelectionBatch::default();
     for (index, input) in inputs.into_iter().enumerate() {
         let input_index = index as u32;
         let resolved_input = resolve_input(input)?;
         let source = source_for_resolved_input(&resolved_input);
-        match record_from_resolved_input(resolved_input) {
-            Ok(mut record) => {
-                record.file_path = internal_input_id(input_index);
+        let id = internal_input_id(input_index);
+        let record = match resolved_input {
+            ResolvedInput::Path(path) => batch.read_file(std::path::Path::new(&path), id),
+            ResolvedInput::Bytes { bytes, .. } => batch.read_bytes(&bytes, id),
+        };
+        match record {
+            Ok(record) => {
                 records.push(IndexedRecord {
                     input_index,
                     source: source.clone().unwrap_or_default(),
@@ -287,6 +292,20 @@ fn select_preferred_views_dto(
         }
     }
 
+    let blocked = batch.blocked_paths();
+    records.retain(|entry| {
+        if !blocked.contains(&entry.record.file_path) {
+            return true;
+        }
+        input_errors.push(InputError {
+            input_index: entry.input_index,
+            source: Some(entry.source.clone()),
+            code: "selection_error".into(),
+            message: "incomplete DBT stack".into(),
+        });
+        false
+    });
+    input_errors.sort_by_key(|error| error.input_index);
     build_selection(records, input_errors, options)
 }
 
@@ -306,15 +325,6 @@ fn resolve_input(input: DicomInput) -> Result<ResolvedInput> {
         )),
         (Some(_), None) => Err(invalid_arg("DicomInput path must not be empty")),
         (None, None) => Err(invalid_arg("DicomInput must provide path or bytes")),
-    }
-}
-
-fn record_from_resolved_input(input: ResolvedInput) -> mammocat_core::Result<CoreMammogramRecord> {
-    match input {
-        ResolvedInput::Path(path) => CoreMammogramRecord::from_file(PathBuf::from(path)),
-        ResolvedInput::Bytes { bytes, filename } => {
-            CoreMammogramRecord::from_bytes(&bytes, filename.as_deref())
-        }
     }
 }
 

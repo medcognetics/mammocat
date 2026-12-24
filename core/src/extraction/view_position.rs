@@ -222,11 +222,9 @@ pub fn extract_view_modifiers(dcm: &InMemDicomObject) -> BTreeSet<MammographyVie
 
 /// Check all structured views before resolving conflicts or falling back to descriptions.
 pub(super) fn has_specimen_view(dcm: &InMemDicomObject) -> bool {
-    if get_string_value(dcm, VIEW_POSITION_TAG).is_some_and(|value| {
-        value
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|part| part.eq_ignore_ascii_case("specimen"))
-    }) {
+    if get_string_value(dcm, VIEW_POSITION_TAG)
+        .is_some_and(|value| contains_view_token(&value.to_ascii_lowercase(), "specimen"))
+    {
         return true;
     }
     dcm.element(VIEW_CODE_SEQUENCE)

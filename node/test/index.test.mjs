@@ -504,3 +504,30 @@ test("stereo scouts retain metadata but cannot supply a preferred view", async (
   assert.equal(selection.inputErrors.length, 1)
   assert.match(selection.inputErrors[0].message, /interventional/)
 })
+
+test("batch selection withholds surviving slices of an aborted stack", () => {
+  const inputs = [1, 2, 3].map(instance => ({
+    bytes: createMammogramBytes({
+      instance,
+      aborted: instance === 3,
+      imageType: "DERIVED\\PRIMARY",
+      seriesDescription: "TOMO LMLO",
+      sopInstanceUid: `1.2.826.0.1.3680043.10.543.1.1.${instance}`,
+    }),
+  }))
+  const result = selectPreferredViews(inputs)
+  assert.equal(result.inputErrors.length, 3)
+  assert.equal(result.views.lmlo, null)
+})
+
+test("tomo-first cannot restore blocked slices with contradictory 2D tokens", () => {
+  const inputs = [1, 2, 3].map(instance => ({
+    bytes: createMammogramBytes({
+      instance,
+      aborted: instance === 3,
+      imageType: "DERIVED\\PRIMARY\\GENERATED_2D\\TOMO",
+      seriesDescription: "TOMO LMLO",
+    }),
+  }))
+  assert.equal(selectPreferredViews(inputs, { preferenceOrder: "tomo-first" }).views.lmlo, null)
+})
