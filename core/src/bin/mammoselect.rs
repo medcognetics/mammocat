@@ -1,10 +1,10 @@
 use clap::{Parser, ValueEnum};
 use log::{error, info, warn};
 use mammocat_core::{
-    collect_dicom_files, get_preferred_views_filtered_with_study_mode_and_warnings, DbtObjectKind,
-    FilterConfig, MammogramRecord, MammogramType, MammogramView, MammographyViewModifier,
-    PreferenceOrder, PreferredViewSelectionWithWarnings, SelectionWarning, StudySelectionMode,
-    ViewFallbackPolicy, ViewModifierPolicy, ViewPosition, STANDARD_MAMMO_VIEWS,
+    get_preferred_views_filtered_with_study_mode_and_warnings, DbtObjectKind, FilterConfig,
+    MammogramRecord, MammogramType, MammogramView, MammographyViewModifier, PreferenceOrder,
+    PreferredViewSelectionWithWarnings, SelectionWarning, StudySelectionMode, ViewFallbackPolicy,
+    ViewModifierPolicy, ViewPosition, STANDARD_MAMMO_VIEWS,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -249,14 +249,15 @@ fn main() {
     let preference_order: PreferenceOrder = cli.preference.into();
 
     // Collect all .dcm files
-    let dicom_files = match collect_dicom_files(&cli.directory) {
-        Ok(files) => files,
-        Err(e) => {
-            error!("Failed to read directory: {}", e);
-            eprintln!("Error: Failed to read directory: {}", e);
-            process::exit(1);
-        }
-    };
+    let (mut batch, dicom_files) =
+        match mammocat_core::dbt::SelectionBatch::directory(&cli.directory, false) {
+            Ok(files) => files,
+            Err(e) => {
+                error!("Failed to read directory: {}", e);
+                eprintln!("Error: Failed to read directory: {}", e);
+                process::exit(1);
+            }
+        };
 
     if dicom_files.is_empty() {
         eprintln!("Error: No DICOM files (.dcm) found in directory");
@@ -267,8 +268,9 @@ fn main() {
 
     // Create records from files
     let mut records = Vec::new();
+
     for file_path in dicom_files {
-        match MammogramRecord::from_file(file_path.clone()) {
+        match batch.read_file(&file_path, file_path.clone()) {
             Ok(record) => {
                 info!("Processed: {}", file_path.display());
                 records.push(record);
@@ -279,6 +281,8 @@ fn main() {
         }
     }
 
+    let blocked = batch.blocked_paths();
+    records.retain(|r| !blocked.contains(&r.file_path));
     if records.is_empty() {
         eprintln!("Error: No valid mammogram files could be processed");
         process::exit(1);
@@ -785,7 +789,7 @@ mod tests {
         File::create(temp_dir.path().join("file4.DICOM")).unwrap(); // uppercase
         File::create(temp_dir.path().join("file5.txt")).unwrap();
 
-        let files = collect_dicom_files(&temp_dir.path().to_path_buf()).unwrap();
+        let files = mammocat_core::collect_dicom_files(&temp_dir.path().to_path_buf()).unwrap();
 
         // Should find 4 files (.dcm and .dicom, case-insensitive)
         assert_eq!(files.len(), 4);
@@ -808,7 +812,7 @@ mod tests {
             .write_all(b"not dicom")
             .unwrap();
 
-        let files = collect_dicom_files(&temp_dir.path().to_path_buf()).unwrap();
+        let files = mammocat_core::collect_dicom_files(&temp_dir.path().to_path_buf()).unwrap();
 
         // Should find only the valid DICOM file
         assert_eq!(files.len(), 1);

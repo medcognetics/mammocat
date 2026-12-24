@@ -95,8 +95,7 @@ pub fn extract_mammogram_type_impl(
         return Ok(MammogramType::DbtMip);
     }
 
-    if !series_desc.is_empty() && (series_desc.contains("s-view") || series_desc.contains("c-view"))
-    {
+    if named_synthetic_view(&series_desc) {
         return Ok(MammogramType::Synth);
     }
 
@@ -142,6 +141,10 @@ pub fn extract_mammogram_type_impl(
     Ok(MammogramType::Ffdm)
 }
 
+pub(crate) fn named_synthetic_view(lowercase_description: &str) -> bool {
+    lowercase_description.contains("s-view") || lowercase_description.contains("c-view")
+}
+
 /// Synthesized 2D exports, including Fujifilm S-View/S-View+, can omit both
 /// SeriesDescription and GENERATED_2D. Infer their type from the combined
 /// header signature without manufacturer or model checks.
@@ -149,7 +152,7 @@ pub fn extract_mammogram_type_impl(
 /// require a derived primary presentation image with no slice/volume evidence.
 /// Allow empty or numeric trailing ImageType values, including vendor markers.
 /// Keep this after explicit SYNTH, DBT MIP, TOMO and ambiguity classification.
-fn is_synth_2d_from_tomosynthesis(dcm: &InMemDicomObject, img_type: &ImageType) -> bool {
+pub(crate) fn is_synth_2d_from_tomosynthesis(dcm: &InMemDicomObject, img_type: &ImageType) -> bool {
     string_tag_eq(
         dcm,
         SOP_CLASS_UID,

@@ -1,5 +1,6 @@
 use crate::api::{MammogramExtractor, MammogramMetadata};
 use crate::error::Result;
+use crate::extraction::acquisition::exclusion;
 use crate::extraction::tags::{
     get_string_value, get_u16_value, COLUMNS, LOSSY_IMAGE_COMPRESSION, PIXEL_DATA_TAG, ROWS,
     SERIES_INSTANCE_UID, SOP_INSTANCE_UID, STUDY_INSTANCE_UID,
@@ -172,7 +173,14 @@ impl MammogramRecord {
         let metadata = MammogramExtractor::extract(dcm)?;
         let transfer_syntax_uid =
             transfer_syntax_uid.or_else(|| metadata.transfer_syntax_uid.clone());
-        Self::from_dicom_with_metadata_and_transfer_syntax(path, dcm, metadata, transfer_syntax_uid)
+        let reason = exclusion(dcm);
+        Self::from_dicom_with_metadata_and_transfer_syntax(
+            path,
+            dcm,
+            metadata,
+            transfer_syntax_uid,
+            reason,
+        )
     }
 
     /// Creates a record from an already-opened DICOM file object.
@@ -182,16 +190,30 @@ impl MammogramRecord {
             .transfer_syntax_uid
             .clone()
             .or_else(|| normalize_transfer_syntax_uid(dcm.meta().transfer_syntax()));
-        Self::from_dicom_with_metadata_and_transfer_syntax(path, dcm, metadata, transfer_syntax_uid)
+        let reason = exclusion(dcm);
+        Self::from_dicom_with_metadata_and_transfer_syntax(
+            path,
+            dcm,
+            metadata,
+            transfer_syntax_uid,
+            reason,
+        )
     }
 
     pub(crate) fn from_dicom_with_metadata(
         path: PathBuf,
         dcm: &InMemDicomObject,
         metadata: MammogramMetadata,
+        reason: Option<&str>,
     ) -> Result<Self> {
         let transfer_syntax_uid = metadata.transfer_syntax_uid.clone();
-        Self::from_dicom_with_metadata_and_transfer_syntax(path, dcm, metadata, transfer_syntax_uid)
+        Self::from_dicom_with_metadata_and_transfer_syntax(
+            path,
+            dcm,
+            metadata,
+            transfer_syntax_uid,
+            reason,
+        )
     }
 
     fn from_dicom_with_metadata_and_transfer_syntax(
@@ -199,7 +221,13 @@ impl MammogramRecord {
         dcm: &InMemDicomObject,
         metadata: MammogramMetadata,
         transfer_syntax_uid: Option<String>,
+        reason: Option<&str>,
     ) -> Result<Self> {
+        if let Some(reason) = reason {
+            return Err(crate::error::MammocatError::ExtractionError(format!(
+                "ineligible mammography acquisition: {reason}"
+            )));
+        }
         let is_lossy_compressed = is_lossy_compressed(dcm, transfer_syntax_uid.as_deref());
         Ok(Self {
             file_path: path,

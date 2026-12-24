@@ -15,7 +15,7 @@ use dicom_object::{open_file, FileDicomObject, FileMetaTable, InMemDicomObject, 
 
 use crate::api::{MammogramExtractor, MammogramMetadata};
 use crate::completion::{plan_completion, CompletionOptions};
-use crate::dicom_files::collect_dicom_files;
+
 use crate::extraction::tags::{
     get_string_value, BITS_ALLOCATED, BITS_STORED, COLUMNS, DICOM_MAGIC_BYTES, HIGH_BIT,
     IMAGER_PIXEL_SPACING, IMAGE_LATERALITY, IMAGE_TYPE, LOSSY_IMAGE_COMPRESSION,
@@ -649,6 +649,7 @@ impl ValidationReport {
 }
 
 struct FileValidationOutcome {
+    info: Option<crate::dbt::DicomFileInfo>,
     report: FileValidationReport,
     record: Option<MammogramRecord>,
 }
@@ -839,10 +840,12 @@ pub fn validate_directory_path(
         return validate_zip_path(path, options);
     }
 
-    let dicom_files =
-        collect_dicom_files(path).map_err(|source| ValidationRuntimeError::ReadDirectory {
-            path: path.to_path_buf(),
-            source,
+    let (batch, dicom_files) =
+        crate::dbt::SelectionBatch::directory(path, false).map_err(|source| {
+            ValidationRuntimeError::ReadDirectory {
+                path: path.to_path_buf(),
+                source,
+            }
         })?;
     let outcomes = dicom_files
         .into_iter()
@@ -854,6 +857,7 @@ pub fn validate_directory_path(
         "directory",
         options,
         outcomes,
+        batch,
     ))
 }
 
@@ -878,6 +882,7 @@ fn validate_zip_path(
         });
     }
     let mut entries = Vec::new();
+    let mut batch = crate::dbt::SelectionBatch::default();
     for index in 0..archive.len() {
         let mut entry =
             archive
@@ -913,10 +918,6 @@ fn validate_zip_path(
             entries.push(ZipDicomEntry { index, entry_name });
             continue;
         }
-        if Path::new(&entry_name).extension().is_some() {
-            continue;
-        }
-
         let mut header = [0_u8; 132];
         match entry.read_exact(&mut header) {
             Ok(()) if has_dicom_magic(&header) => entries.push(ZipDicomEntry { index, entry_name }),
@@ -953,6 +954,28 @@ fn validate_zip_path(
                     path: path.to_path_buf(),
                     source,
                 })?;
+        let source_path = zip_entry_path(path, &entry.entry_name);
+        let name = Path::new(&entry.entry_name);
+        if name.extension().is_some() && !has_dicom_extension(name) {
+            let dcm = dicom_object::OpenFileOptions::new()
+                .read_until(dicom_dictionary_std::tags::PIXEL_DATA)
+                .from_reader(&mut zip_entry)
+                .map_err(|error| ValidationRuntimeError::ReadZipEntry {
+                    path: path.to_path_buf(),
+                    entry: entry.entry_name.clone(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                })?;
+            // ZIP checks integrity at EOF. Do not retain the pixel payload.
+            std::io::copy(&mut zip_entry, &mut std::io::sink()).map_err(|source| {
+                ValidationRuntimeError::ReadZipEntry {
+                    path: path.to_path_buf(),
+                    entry: entry.entry_name.clone(),
+                    source,
+                }
+            })?;
+            let _ = batch.add(source_path, &dcm);
+            continue;
+        }
         let mut bytes = Vec::new();
         zip_entry.read_to_end(&mut bytes).map_err(|source| {
             ValidationRuntimeError::ReadZipEntry {
@@ -961,7 +984,6 @@ fn validate_zip_path(
                 source,
             }
         })?;
-        let source_path = zip_entry_path(path, &entry.entry_name);
         outcomes.push(validate_dicom_bytes_with_record(
             source_path,
             &bytes,
@@ -969,7 +991,9 @@ fn validate_zip_path(
         ));
     }
 
-    Ok(validate_file_collection(path, "zip", options, outcomes))
+    Ok(validate_file_collection(
+        path, "zip", options, outcomes, batch,
+    ))
 }
 
 struct ZipDicomEntry {
@@ -981,7 +1005,8 @@ fn validate_file_collection(
     path: &Path,
     source_type: &str,
     options: &ValidationOptions,
-    outcomes: Vec<FileValidationOutcome>,
+    mut outcomes: Vec<FileValidationOutcome>,
+    mut batch: crate::dbt::SelectionBatch,
 ) -> ValidationReport {
     let mut report = ValidationReport::new(path, source_type, options.profile, outcomes.len());
 
@@ -1002,6 +1027,24 @@ fn validate_file_collection(
         return report;
     }
 
+    batch.infos.extend(
+        outcomes
+            .iter_mut()
+            .filter_map(|outcome| outcome.info.take()),
+    );
+    let blocked = batch.blocked_paths();
+    for outcome in &mut outcomes {
+        if let Some(record) = outcome.record.take_if(|r| blocked.contains(&r.file_path)) {
+            reset_selection_eligibility(&mut outcome.report);
+            validate_selection_eligibility(
+                &mut outcome.report,
+                Some(&record.metadata),
+                &options.filter_config,
+                Some("incomplete_dbt_stack"),
+            );
+            outcome.report.finalize();
+        }
+    }
     let records_for_refinement: Vec<MammogramRecord> = outcomes
         .iter()
         .filter(|outcome| {
@@ -1151,17 +1194,23 @@ fn apply_refined_record_to_file_report(
     }
 
     reset_selection_eligibility(report);
-    validate_selection_eligibility(report, Some(metadata), filter_config);
+    validate_selection_eligibility(report, Some(metadata), filter_config, None);
     report.finalize();
 }
 
 fn reset_selection_eligibility(report: &mut FileValidationReport) {
-    report
-        .warnings
-        .retain(|message| message.code != "selection_filter_warning");
-    report
-        .checks
-        .retain(|check| check.name != "Selection eligibility");
+    report.warnings.retain(|message| {
+        !matches!(
+            message.code.as_str(),
+            "selection_filter_warning" | "selection_ranking_warning"
+        )
+    });
+    report.checks.retain(|check| {
+        !matches!(
+            check.name.as_str(),
+            "Selection eligibility" | "Selection ranking"
+        )
+    });
     report.selection = SelectionEligibilityReport {
         eligible: false,
         ..SelectionEligibilityReport::default()
@@ -1188,6 +1237,7 @@ fn validate_file_with_record(path: &Path, options: &ValidationOptions) -> FileVa
         report.finalize();
         return FileValidationOutcome {
             report,
+            info: None,
             record: None,
         };
     }
@@ -1204,12 +1254,25 @@ fn validate_file_with_record(path: &Path, options: &ValidationOptions) -> FileVa
         Err(PixelDataProbeError::Unsupported(_)) => {
             validate_open_result_with_record(path.to_path_buf(), open_file(path), options, None)
         }
-        Err(PixelDataProbeError::InvalidPixelData(source)) => validate_open_result_with_record(
-            path.to_path_buf(),
-            Err(format!("PixelData probe failed: {source}")),
-            options,
-            None,
-        ),
+        Err(PixelDataProbeError::InvalidPixelData(source)) => {
+            let mut outcome = validate_open_result_with_record(
+                path.to_path_buf(),
+                Err(format!("PixelData probe failed: {source}")),
+                options,
+                None,
+            );
+            if let Ok(dcm) = OpenFileOptions::new()
+                .read_until(PIXEL_DATA_TAG)
+                .open_file(path)
+            {
+                outcome.info = Some(crate::dbt::validation_info(
+                    path,
+                    &dcm,
+                    crate::MammogramExtractor::extract_file(&dcm).ok().as_ref(),
+                ));
+            }
+            outcome
+        }
     }
 }
 
@@ -1218,13 +1281,25 @@ fn validate_dicom_bytes_with_record(
     bytes: &[u8],
     options: &ValidationOptions,
 ) -> FileValidationOutcome {
-    let cursor = Cursor::new(bytes);
-    validate_open_result_with_record(
-        source_path,
-        FileDicomObject::from_reader(cursor),
+    let mut outcome = validate_open_result_with_record(
+        source_path.clone(),
+        FileDicomObject::from_reader(Cursor::new(bytes)),
         options,
         None,
-    )
+    );
+    if outcome.info.is_none() {
+        if let Ok(dcm) = OpenFileOptions::new()
+            .read_until(PIXEL_DATA_TAG)
+            .from_reader(Cursor::new(bytes))
+        {
+            outcome.info = Some(crate::dbt::validation_info(
+                &source_path,
+                &dcm,
+                crate::MammogramExtractor::extract_file(&dcm).ok().as_ref(),
+            ));
+        }
+    }
+    outcome
 }
 
 fn validate_open_result_with_record<E>(
@@ -1249,6 +1324,7 @@ where
             report.finalize();
             return FileValidationOutcome {
                 report,
+                info: None,
                 record: None,
             };
         }
@@ -1266,13 +1342,29 @@ where
     );
     validate_canonical_completion(&mut report, &dcm);
     let metadata = validate_extraction(&mut report, &dcm, options.profile, allow_non_mg_modality);
+    let info = Some(crate::dbt::validation_info(
+        &source_path,
+        &dcm,
+        metadata.as_ref(),
+    ));
+    let exclusion = crate::extraction::acquisition::exclusion(&dcm);
     let record = metadata.as_ref().and_then(|metadata| {
-        MammogramRecord::from_dicom_with_metadata(source_path, &dcm, metadata.clone()).ok()
+        MammogramRecord::from_dicom_with_metadata(source_path, &dcm, metadata.clone(), exclusion)
+            .ok()
     });
-    validate_selection_eligibility(&mut report, metadata.as_ref(), &options.filter_config);
+    validate_selection_eligibility(
+        &mut report,
+        metadata.as_ref(),
+        &options.filter_config,
+        exclusion,
+    );
 
     report.finalize();
-    FileValidationOutcome { report, record }
+    FileValidationOutcome {
+        report,
+        record,
+        info,
+    }
 }
 
 fn validate_canonical_completion(
@@ -1883,6 +1975,7 @@ fn validate_selection_eligibility(
     report: &mut FileValidationReport,
     metadata: Option<&MammogramMetadata>,
     filter_config: &FilterConfig,
+    exclusion: Option<&str>,
 ) {
     let Some(metadata) = metadata else {
         report.selection.eligible = false;
@@ -1890,6 +1983,9 @@ fn validate_selection_eligibility(
             .selection
             .filtered_by
             .push("extraction_failed".to_string());
+        if let Some(reason) = exclusion {
+            report.selection.filtered_by.push(reason.to_string());
+        }
         return;
     };
 
@@ -1897,6 +1993,9 @@ fn validate_selection_eligibility(
     report.selection.mammogram_view = Some(view.to_string());
     report.selection.standard_view = Some(metadata.is_standard_view());
     let mut filtered_by = Vec::new();
+    if let Some(reason) = exclusion {
+        filtered_by.push(reason.to_string());
+    }
 
     if let Some(allowed_types) = &filter_config.allowed_types {
         if !allowed_types.contains(&metadata.mammogram_type) {
@@ -2670,7 +2769,7 @@ mod tests {
         validate_pixel_fields(&mut report, dcm, profile, None);
         validate_canonical_completion(&mut report, dcm);
         let metadata = validate_extraction(&mut report, dcm, profile, false);
-        validate_selection_eligibility(&mut report, metadata.as_ref(), filter_config);
+        validate_selection_eligibility(&mut report, metadata.as_ref(), filter_config, None);
         report.finalize();
         report
     }

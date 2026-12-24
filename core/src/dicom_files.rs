@@ -118,13 +118,26 @@ pub fn ensure_no_symlink_components(path: &Path) -> std::io::Result<()> {
 pub(crate) fn collect_recursive_file_inventory(
     directory: &Path,
 ) -> std::io::Result<RecursiveFileInventory> {
-    fn visit(directory: &Path, inventory: &mut RecursiveFileInventory) -> std::io::Result<()> {
+    collect_file_inventory(directory, true)
+}
+
+pub(crate) fn collect_file_inventory(
+    directory: &Path,
+    recursive: bool,
+) -> std::io::Result<RecursiveFileInventory> {
+    fn visit(
+        directory: &Path,
+        inventory: &mut RecursiveFileInventory,
+        recursive: bool,
+    ) -> std::io::Result<()> {
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
             let file_type = entry.file_type()?;
             let path = entry.path();
             if is_dir(&file_type, &path) {
-                visit(&path, inventory)?;
+                if recursive {
+                    visit(&path, inventory, recursive)?;
+                }
             } else if is_file(&file_type, &path) {
                 let file_kind = inventory_file_kind(&path);
                 if file_kind.mammogram_candidate {
@@ -147,7 +160,7 @@ pub(crate) fn collect_recursive_file_inventory(
         dbt_files: Vec::new(),
         dbt_skipped_files: Vec::new(),
     };
-    visit(directory, &mut inventory)?;
+    visit(directory, &mut inventory, recursive)?;
     inventory.all_files.sort();
     inventory.dicom_files.sort();
     inventory.dbt_files.sort();

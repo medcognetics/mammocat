@@ -43,7 +43,7 @@ export function createMammogramBytes(options = {}) {
     requestedSopClassUid ?? (mammogramType === "TOMO"
       ? BREAST_TOMOSYNTHESIS_SOP_CLASS_UID
       : DIGITAL_MAMMOGRAPHY_SOP_CLASS_UID)
-  const imageType = imageTypeForMammogramType(mammogramType)
+  const imageType = options.imageType ?? imageTypeForMammogramType(mammogramType)
   const numberOfFrames = mammogramType === "TOMO" ? "50" : "1"
 
   const metaElements = [
@@ -61,11 +61,14 @@ export function createMammogramBytes(options = {}) {
     element(0x0008, 0x0016, "UI", sopClassUid),
     element(0x0008, 0x0018, "UI", sopInstanceUid),
     element(0x0008, 0x0060, "CS", modality),
-    element(0x0008, 0x103e, "LO", seriesDescriptionForMammogramType(mammogramType)),
+    element(0x0008, 0x103e, "LO", options.seriesDescription ?? seriesDescriptionForMammogramType(mammogramType)),
     element(0x0018, 0x5101, "CS", viewPosition),
+    ...(options.aborted ? [element(0x0018, 0x7064, "CS", "ABORTED")] : []),
     element(0x0020, 0x000d, "UI", studyInstanceUid),
     element(0x0020, 0x000e, "UI", seriesInstanceUid),
+    ...(options.instance ? [element(0x0020, 0x0013, "IS", String(options.instance))] : []),
     element(0x0020, 0x0062, "CS", laterality),
+    ...(options.concatenationUid ? [element(0x0020, 0x9161, "UI", options.concatenationUid)] : []),
     patientOrientation == null
       ? new Uint8Array()
       : element(
