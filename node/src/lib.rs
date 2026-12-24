@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::PathBuf;
 
-use dicom_object::OpenFileOptions;
+use dicom_object::{FileDicomObject, InMemDicomObject, OpenFileOptions};
 use mammocat_core::{
     assess_conventional_orientation as assess_core_conventional_orientation,
     collect_dicom_files_recursively, get_preferred_views_filtered_with_study_mode_and_warnings,
@@ -197,9 +197,9 @@ enum ResolvedInput {
     ts_return_type = "MammogramMetadata"
 )]
 pub fn extract_metadata(env: Env, input: DicomInput) -> Result<Unknown<'static>> {
-    let input = resolve_input(input)?;
-    let record = record_from_resolved_input(input).map_err(to_napi_error)?;
-    env.to_js_value(&metadata_to_dto(&record.metadata))
+    let dcm = read_header(resolve_input(input)?)?;
+    let metadata = mammocat_core::MammogramExtractor::extract_file(&dcm).map_err(to_napi_error)?;
+    env.to_js_value(&metadata_to_dto(&metadata))
 }
 
 #[napi(
@@ -207,29 +207,25 @@ pub fn extract_metadata(env: Env, input: DicomInput) -> Result<Unknown<'static>>
     ts_return_type = "ConventionalOrientationAssessment"
 )]
 pub fn assess_conventional_orientation(env: Env, input: DicomInput) -> Result<Unknown<'static>> {
-    let input = resolve_input(input)?;
-    let assessment = match input {
-        ResolvedInput::Path(path) => {
-            let dcm = OpenFileOptions::new()
-                .read_until(mammocat_core::extraction::PIXEL_DATA_TAG)
-                .open_file(&path)
-                .map_err(|error| {
-                    Error::new(
-                        Status::GenericFailure,
-                        format!("Failed to open DICOM file {path}: {error}"),
-                    )
-                })?;
-            assess_core_conventional_orientation(&dcm)
-        }
-        ResolvedInput::Bytes { bytes, .. } => {
-            let dcm = OpenFileOptions::new()
-                .read_until(mammocat_core::extraction::PIXEL_DATA_TAG)
-                .from_reader(Cursor::new(bytes))
-                .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?;
-            assess_core_conventional_orientation(&dcm)
-        }
-    };
-    env.to_js_value(&orientation_to_dto(&assessment))
+    let dcm = read_header(resolve_input(input)?)?;
+    env.to_js_value(&orientation_to_dto(&assess_core_conventional_orientation(
+        &dcm,
+    )))
+}
+
+fn read_header(input: ResolvedInput) -> Result<FileDicomObject<InMemDicomObject>> {
+    let options = OpenFileOptions::new().read_until(mammocat_core::extraction::PIXEL_DATA_TAG);
+    match input {
+        ResolvedInput::Path(path) => options.open_file(&path).map_err(|error| {
+            Error::new(
+                Status::GenericFailure,
+                format!("Failed to open DICOM file {path}: {error}"),
+            )
+        }),
+        ResolvedInput::Bytes { bytes, .. } => options
+            .from_reader(Cursor::new(bytes))
+            .map_err(|error| Error::new(Status::GenericFailure, error.to_string())),
+    }
 }
 
 #[napi(

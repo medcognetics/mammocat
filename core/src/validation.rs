@@ -1151,7 +1151,7 @@ fn apply_refined_record_to_file_report(
     }
 
     reset_selection_eligibility(report);
-    validate_selection_eligibility(report, Some(metadata), filter_config);
+    validate_selection_eligibility(report, Some(metadata), filter_config, None);
     report.finalize();
 }
 
@@ -1266,10 +1266,17 @@ where
     );
     validate_canonical_completion(&mut report, &dcm);
     let metadata = validate_extraction(&mut report, &dcm, options.profile, allow_non_mg_modality);
+    let exclusion = crate::extraction::acquisition::exclusion(&dcm);
     let record = metadata.as_ref().and_then(|metadata| {
-        MammogramRecord::from_dicom_with_metadata(source_path, &dcm, metadata.clone()).ok()
+        MammogramRecord::from_dicom_with_metadata(source_path, &dcm, metadata.clone(), exclusion)
+            .ok()
     });
-    validate_selection_eligibility(&mut report, metadata.as_ref(), &options.filter_config);
+    validate_selection_eligibility(
+        &mut report,
+        metadata.as_ref(),
+        &options.filter_config,
+        exclusion,
+    );
 
     report.finalize();
     FileValidationOutcome { report, record }
@@ -1883,6 +1890,7 @@ fn validate_selection_eligibility(
     report: &mut FileValidationReport,
     metadata: Option<&MammogramMetadata>,
     filter_config: &FilterConfig,
+    exclusion: Option<&str>,
 ) {
     let Some(metadata) = metadata else {
         report.selection.eligible = false;
@@ -1897,6 +1905,9 @@ fn validate_selection_eligibility(
     report.selection.mammogram_view = Some(view.to_string());
     report.selection.standard_view = Some(metadata.is_standard_view());
     let mut filtered_by = Vec::new();
+    if let Some(reason) = exclusion {
+        filtered_by.push(reason.to_string());
+    }
 
     if let Some(allowed_types) = &filter_config.allowed_types {
         if !allowed_types.contains(&metadata.mammogram_type) {
@@ -2670,7 +2681,7 @@ mod tests {
         validate_pixel_fields(&mut report, dcm, profile, None);
         validate_canonical_completion(&mut report, dcm);
         let metadata = validate_extraction(&mut report, dcm, profile, false);
-        validate_selection_eligibility(&mut report, metadata.as_ref(), filter_config);
+        validate_selection_eligibility(&mut report, metadata.as_ref(), filter_config, None);
         report.finalize();
         report
     }

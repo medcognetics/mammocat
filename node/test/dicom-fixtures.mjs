@@ -43,7 +43,7 @@ export function createMammogramBytes(options = {}) {
     requestedSopClassUid ?? (mammogramType === "TOMO"
       ? BREAST_TOMOSYNTHESIS_SOP_CLASS_UID
       : DIGITAL_MAMMOGRAPHY_SOP_CLASS_UID)
-  const imageType = imageTypeForMammogramType(mammogramType)
+  const imageType = options.imageType ?? imageTypeForMammogramType(mammogramType)
   const numberOfFrames = mammogramType === "TOMO" ? "50" : "1"
 
   const metaElements = [

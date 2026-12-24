@@ -493,3 +493,14 @@ test("package metadata wires supported native packages", async () => {
 function tempDir() {
   return mkdtemp(join(tmpdir(), "mammocat-node-test-"))
 }
+
+test("stereo scouts retain metadata but cannot supply a preferred view", async () => {
+  const scout = { bytes: createMammogramBytes({ imageType: "ORIGINAL\\PRIMARY\\STEREO_SCOUT" }) }
+  const path = join(await tempDir(), "scout.dcm")
+  await writeFile(path, scout.bytes)
+  assert.deepEqual(extractMetadata({ path }), extractMetadata(scout))
+  assert.equal(extractMetadata(scout).laterality, "left")
+  const selection = selectPreferredViews([scout, { bytes: createMammogramBytes() }])
+  assert.equal(selection.inputErrors.length, 1)
+  assert.match(selection.inputErrors[0].message, /interventional/)
+})

@@ -315,6 +315,7 @@ impl Drop for StagingDirectory {
 
 #[derive(Debug, Clone)]
 struct DicomFileInfo {
+    exclusion: Option<&'static str>,
     relative_path: PathBuf,
     study_instance_uid: Option<String>,
     series_instance_uid: Option<String>,
@@ -340,7 +341,7 @@ struct DicomFileInfo {
 }
 
 pub(crate) struct DbtPlanningScan {
-    pub report: DbtScanReport,
+    pub report: Option<DbtScanReport>,
     pub records: Vec<MammogramRecord>,
     pub warnings: Vec<String>,
 }
@@ -429,6 +430,7 @@ pub(crate) fn scan_dbt_study_for_planning(
     input: &Path,
     inventory: &RecursiveFileInventory,
     record_errors_as_warnings: bool,
+    include_dbt: bool,
 ) -> Result<DbtPlanningScan> {
     let mut skipped_files: Vec<DbtSkippedFile> = inventory
         .dbt_skipped_files
@@ -465,7 +467,7 @@ pub(crate) fn scan_dbt_study_for_planning(
                 }
             }
         } else {
-            match read_dicom_info(input, path) {
+            match read_dicom_info(input, path, true) {
                 Ok(info) => dicom_infos.push(info),
                 Err(reason) => skipped_files.push(DbtSkippedFile {
                     path: path.display().to_string(),
@@ -475,8 +477,53 @@ pub(crate) fn scan_dbt_study_for_planning(
         }
     }
 
-    let report =
-        build_dbt_scan_report(input, inventory.all_files.len(), dicom_infos, skipped_files)?;
+    // Never compose a partial stack or reintroduce a rejected series via
+    // volume fallback. Keep standalone DBT conversion independent of planning.
+    // A Series Instance UID identifies the series even if an endpoint
+    // slice lacks its Study Instance UID.
+    let blocked: BTreeMap<_, _> = dicom_infos
+        .iter()
+        .filter_map(|info| {
+            let reason = info.exclusion?;
+            Some((info.series_instance_uid.clone()?, reason))
+        })
+        .collect();
+    // No member of a blocked series can participate in DBT composition.
+    // Preserve independent 2D views for ranking only. A model-based Synth
+    // fallback alone cannot distinguish a legacy slice from a 2D image.
+    let stacks = blocked_stack_uids(&dicom_infos, &blocked);
+    let mut blocked_paths = BTreeSet::new();
+    dicom_infos.retain(|info| {
+        let reason = info
+            .exclusion
+            .or_else(|| blocked.get(info.series_instance_uid.as_ref()?).copied());
+        if let Some(reason) = reason {
+            let stack = info
+                .series_instance_uid
+                .as_ref()
+                .is_some_and(|uid| stacks.contains(uid));
+            if info.exclusion.is_some() || !has_independent_2d_evidence(info, stack) {
+                blocked_paths.insert(input.join(&info.relative_path));
+            }
+            skipped_files.push(DbtSkippedFile {
+                path: relative_string(&info.relative_path),
+                reason: format!("series contains ineligible acquisition: {reason}"),
+            });
+            return false;
+        }
+        true
+    });
+    // Record construction already rejected individually excluded files.
+    records.retain(|record| {
+        !blocked_paths.contains(&record.file_path)
+            || (record.metadata.number_of_frames == 1
+                && record.metadata.mammogram_type == crate::types::MammogramType::DbtMip)
+    });
+    let report = include_dbt
+        .then(|| {
+            build_dbt_scan_report(input, inventory.all_files.len(), dicom_infos, skipped_files)
+        })
+        .transpose()?;
 
     Ok(DbtPlanningScan {
         report,
@@ -494,7 +541,7 @@ fn scan_dbt_study_from_file_parts(
     let mut dicom_infos = Vec::with_capacity(files.len());
 
     for path in files {
-        match read_dicom_info(input, &path) {
+        match read_dicom_info(input, &path, false) {
             Ok(info) => dicom_infos.push(info),
             Err(reason) => skipped_files.push(DbtSkippedFile {
                 path: path.display().to_string(),
@@ -762,9 +809,17 @@ fn is_file(file_type: &std::fs::FileType, path: &Path) -> bool {
     file_type.is_file() || (file_type.is_symlink() && path.is_file())
 }
 
-fn read_dicom_info(input: &Path, path: &Path) -> std::result::Result<DicomFileInfo, String> {
+fn read_dicom_info(
+    input: &Path,
+    path: &Path,
+    planning: bool,
+) -> std::result::Result<DicomFileInfo, String> {
     let dcm = open_dicom_metadata(path)?;
-    Ok(dicom_info_from_file(input, path, &dcm))
+    let mut info = dicom_info_from_file(input, path, &dcm);
+    if planning {
+        info.exclusion = crate::extraction::acquisition::exclusion(&dcm);
+    }
+    Ok(info)
 }
 
 fn read_dicom_info_with_record(
@@ -773,7 +828,9 @@ fn read_dicom_info_with_record(
     record_errors_as_warnings: bool,
 ) -> std::result::Result<(DicomFileInfo, Option<Result<MammogramRecord>>), String> {
     let dcm = open_dicom_metadata(path)?;
-    let info = dicom_info_from_file(input, path, &dcm);
+    let mut info = dicom_info_from_file(input, path, &dcm);
+    let metadata = crate::MammogramExtractor::extract_file(&dcm);
+    info.exclusion = crate::extraction::acquisition::exclusion(&dcm);
     let record = if let Some(modality) = non_mg_modality(&info) {
         record_errors_as_warnings.then(|| {
             Err(MammocatError::ExtractionError(format!(
@@ -781,7 +838,9 @@ fn read_dicom_info_with_record(
             )))
         })
     } else {
-        Some(MammogramRecord::from_file_dicom(path.to_path_buf(), &dcm))
+        Some(metadata.and_then(|m| {
+            MammogramRecord::from_dicom_with_metadata(path.to_path_buf(), &dcm, m, info.exclusion)
+        }))
     };
     Ok((info, record))
 }
@@ -809,6 +868,7 @@ fn dicom_info_from_file(
     let relative_path = path.strip_prefix(input).unwrap_or(path).to_path_buf();
 
     DicomFileInfo {
+        exclusion: None,
         relative_path,
         study_instance_uid: get_string(dcm, tags::STUDY_INSTANCE_UID),
         series_instance_uid: get_string(dcm, tags::SERIES_INSTANCE_UID),
@@ -848,6 +908,51 @@ fn is_multiframe_dbt(info: &DicomFileInfo) -> bool {
 
 fn has_dbt_evidence(items: &[DicomFileInfo]) -> bool {
     items.iter().any(has_dbt_text_evidence)
+}
+
+// Conversion needs contiguous slices. Identifying an incomplete stack only
+// needs evidence of tomosynthesis and distinct slice locations. Consecutive
+// instance numbers also occur in conventional repeats.
+fn blocked_stack_uids(
+    infos: &[DicomFileInfo],
+    blocked: &BTreeMap<String, &str>,
+) -> BTreeSet<String> {
+    let mut first_z = BTreeMap::new();
+    let mut stacks = BTreeSet::new();
+    for info in infos {
+        let (Some(uid), Some(z)) = (&info.series_instance_uid, info.image_position_z) else {
+            continue;
+        };
+        if blocked.contains_key(uid)
+            && z.is_finite()
+            && has_dbt_text_evidence(info)
+            && *first_z.entry(uid).or_insert(z) != z
+        {
+            stacks.insert(uid.clone());
+        }
+    }
+    stacks
+}
+
+fn has_independent_2d_evidence(info: &DicomFileInfo, stack: bool) -> bool {
+    if info.number_of_frames.unwrap_or(1) != 1 {
+        return false;
+    }
+    let component = |value: &str| {
+        info.image_type
+            .iter()
+            .any(|part| part.trim().eq_ignore_ascii_case(value))
+    };
+    component("TOMO_2D")
+        || component("GENERATED_2D")
+        || component("LAPLACIAN_MIP")
+        || (!stack
+            && !component("TOMO")
+            && !component("VOLUME")
+            && info
+                .sop_class_uid
+                .as_deref()
+                .is_some_and(|uid| CONVENTIONAL_MAMMOGRAPHY_SOP_CLASS_UIDS.contains(&uid)))
 }
 
 fn is_clearly_conventional_mammography(info: &DicomFileInfo) -> bool {

@@ -220,6 +220,28 @@ pub fn extract_view_modifiers(dcm: &InMemDicomObject) -> BTreeSet<MammographyVie
     extract_view_descriptor(dcm).modifiers
 }
 
+/// Check all structured views before resolving conflicts or falling back to descriptions.
+pub(super) fn has_specimen_view(dcm: &InMemDicomObject) -> bool {
+    if get_string_value(dcm, VIEW_POSITION_TAG).is_some_and(|value| {
+        value
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part.eq_ignore_ascii_case("specimen"))
+    }) {
+        return true;
+    }
+    dcm.element(VIEW_CODE_SEQUENCE)
+        .ok()
+        .and_then(|e| e.items())
+        .is_some_and(|items| {
+            let mut descriptor = MammographyViewDescriptor::default();
+            let mut conflict = false;
+            items.iter().any(|item| {
+                parse_view_code_item(item, &mut descriptor, &mut conflict)
+                    .is_some_and(|candidate| candidate.view == ViewPosition::Specimen)
+            })
+        })
+}
+
 fn parse_view_code_item(
     item: &InMemDicomObject,
     descriptor: &mut MammographyViewDescriptor,

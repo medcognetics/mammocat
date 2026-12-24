@@ -9,7 +9,7 @@ use crate::dbt::{
     scan_dbt_study_for_planning, DbtScanReport, DbtSeriesFinding, DbtSkippedFile,
     DbtUnsupportedSeries,
 };
-use crate::dicom_files::{collect_dicom_files_recursively, collect_recursive_file_inventory};
+use crate::dicom_files::collect_recursive_file_inventory;
 use crate::error::{MammocatError, Result};
 use crate::extraction::{ConventionalOrientationAssessment, ConventionalOrientationStatus};
 use crate::selection::{
@@ -233,37 +233,21 @@ pub fn plan_mammography_collection(
         )));
     }
 
-    let (input_dicom_files, records, warnings, dbt_scan) = if options.selection.include_dbt {
-        let inventory = collect_recursive_file_inventory(input)?;
-        let input_dicom_files = inventory.dicom_files.len();
-        let planning_scan =
-            scan_dbt_study_for_planning(input, &inventory, options.selection.include_2d)?;
-        (
-            input_dicom_files,
-            planning_scan.records,
-            planning_scan.warnings,
-            Some(planning_scan.report),
-        )
-    } else {
-        let dicom_files = collect_dicom_files_recursively(input)?;
-        let input_dicom_files = dicom_files.len();
-        let mut records = Vec::new();
-        let mut warnings = Vec::new();
-        for file_path in dicom_files {
-            match MammogramRecord::from_file(file_path.clone()) {
-                Ok(record) => records.push(record),
-                Err(error) => warnings.push(format!("skipping {}: {error}", file_path.display())),
-            }
-        }
-        (input_dicom_files, records, warnings, None)
-    };
-
+    // Even 2D-only plans need series context so individual slices of an
+    // excluded DBT stack cannot be ranked as conventional views.
+    let inventory = collect_recursive_file_inventory(input)?;
+    let scan = scan_dbt_study_for_planning(
+        input,
+        &inventory,
+        options.selection.include_2d,
+        options.selection.include_dbt,
+    )?;
     build_mammography_plan(
         input,
-        input_dicom_files,
-        records,
-        dbt_scan,
-        warnings,
+        inventory.dicom_files.len(),
+        scan.records,
+        scan.report,
+        scan.warnings,
         options,
     )
 }
