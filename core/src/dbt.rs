@@ -314,7 +314,17 @@ impl Drop for StagingDirectory {
 }
 
 #[derive(Debug, Clone)]
-struct DicomFileInfo {
+pub(crate) struct DicomFileInfo {
+    volumetric: bool,
+    split_part: bool,
+    concatenation: [Option<String>; 2],
+    excluded_acquisition: bool,
+    exclusion: Option<&'static str>,
+    resolved_view: Option<ViewPosition>,
+    resolved_side: Option<crate::types::Laterality>,
+    structured_2d: bool,
+    inferred_2d: bool,
+    dbt_slice: bool,
     relative_path: PathBuf,
     study_instance_uid: Option<String>,
     series_instance_uid: Option<String>,
@@ -323,6 +333,7 @@ struct DicomFileInfo {
     modality: Option<String>,
     number_of_frames: Option<i32>,
     instance_number: Option<i32>,
+    slice_location: Option<f64>,
     image_position_z: Option<f64>,
     rows: Option<u16>,
     columns: Option<u16>,
@@ -337,10 +348,19 @@ struct DicomFileInfo {
     view_position: Option<String>,
     series_description: Option<String>,
     image_type: Vec<String>,
+    frame_type: Vec<String>,
+    contrast_addition: bool,
+    plane_positions: [Option<PlanePosition>; 3],
+    orientation: Option<[f64; 3]>,
+    reference_uid: Option<String>,
+    sop_uid: Option<String>,
+    meta_class: Option<String>,
+    frame_stacks: Vec<(String, String)>,
+    stack_position: Option<i32>,
 }
 
 pub(crate) struct DbtPlanningScan {
-    pub report: DbtScanReport,
+    pub report: Option<DbtScanReport>,
     pub records: Vec<MammogramRecord>,
     pub warnings: Vec<String>,
 }
@@ -429,6 +449,7 @@ pub(crate) fn scan_dbt_study_for_planning(
     input: &Path,
     inventory: &RecursiveFileInventory,
     record_errors_as_warnings: bool,
+    include_dbt: bool,
 ) -> Result<DbtPlanningScan> {
     let mut skipped_files: Vec<DbtSkippedFile> = inventory
         .dbt_skipped_files
@@ -465,7 +486,7 @@ pub(crate) fn scan_dbt_study_for_planning(
                 }
             }
         } else {
-            match read_dicom_info(input, path) {
+            match read_dicom_info(input, path, true) {
                 Ok(info) => dicom_infos.push(info),
                 Err(reason) => skipped_files.push(DbtSkippedFile {
                     path: path.display().to_string(),
@@ -475,8 +496,38 @@ pub(crate) fn scan_dbt_study_for_planning(
         }
     }
 
-    let report =
-        build_dbt_scan_report(input, inventory.all_files.len(), dicom_infos, skipped_files)?;
+    // Never compose a partial stack or reintroduce a rejected series via
+    // volume fallback. Keep standalone DBT conversion independent of planning.
+    // A Series Instance UID identifies the series even if an endpoint
+    // slice lacks its Study Instance UID.
+    let (blocked, blocked_paths) = selection_exclusions(&dicom_infos);
+    dicom_infos.retain(|info| {
+        let reason = blocked.get(&info.relative_path);
+        if let Some(reason) = reason {
+            skipped_files.push(DbtSkippedFile {
+                path: relative_string(&info.relative_path),
+                reason: format!("series contains ineligible acquisition: {reason}"),
+            });
+            return false;
+        }
+        true
+    });
+    records.retain(|record| {
+        let path = record
+            .file_path
+            .strip_prefix(input)
+            .unwrap_or(&record.file_path);
+        if blocked_paths.contains(path) {
+            warnings.push(format!("skipping {}: incomplete DBT stack", path.display()));
+            return false;
+        }
+        true
+    });
+    let report = include_dbt
+        .then(|| {
+            build_dbt_scan_report(input, inventory.all_files.len(), dicom_infos, skipped_files)
+        })
+        .transpose()?;
 
     Ok(DbtPlanningScan {
         report,
@@ -494,7 +545,7 @@ fn scan_dbt_study_from_file_parts(
     let mut dicom_infos = Vec::with_capacity(files.len());
 
     for path in files {
-        match read_dicom_info(input, &path) {
+        match read_dicom_info(input, &path, false) {
             Ok(info) => dicom_infos.push(info),
             Err(reason) => skipped_files.push(DbtSkippedFile {
                 path: path.display().to_string(),
@@ -762,9 +813,339 @@ fn is_file(file_type: &std::fs::FileType, path: &Path) -> bool {
     file_type.is_file() || (file_type.is_symlink() && path.is_file())
 }
 
-fn read_dicom_info(input: &Path, path: &Path) -> std::result::Result<DicomFileInfo, String> {
+/// Keep header evidence from rejected inputs until the entire batch is known.
+/// Use a distinct path or identifier per input, then remove blocked paths before ranking.
+#[derive(Default)]
+pub struct SelectionBatch {
+    pub(crate) infos: Vec<DicomFileInfo>,
+}
+
+impl SelectionBatch {
+    /// Scan extra DICOM headers for exclusions without admitting them as candidates.
+    pub fn directory(root: &Path, recursive: bool) -> std::io::Result<(Self, Vec<PathBuf>)> {
+        let inventory = crate::dicom_files::collect_file_inventory(root, recursive)?;
+        let mut batch = Self::default();
+        for path in inventory.dbt_files {
+            if inventory.dicom_files.binary_search(&path).is_err() {
+                let _ = batch.read_file(&path, path.clone());
+            }
+        }
+        Ok((batch, inventory.dicom_files))
+    }
+
+    pub fn read_file(&mut self, path: &Path, id: PathBuf) -> Result<MammogramRecord> {
+        let dcm = OpenFileOptions::new()
+            .read_until(PIXEL_DATA_TAG)
+            .open_file(path)?;
+        self.add(id, &dcm)
+    }
+
+    pub fn read_bytes(&mut self, bytes: &[u8], id: PathBuf) -> Result<MammogramRecord> {
+        let dcm = OpenFileOptions::new()
+            .read_until(PIXEL_DATA_TAG)
+            .from_reader(std::io::Cursor::new(bytes))?;
+        self.add(id, &dcm)
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        id: PathBuf,
+        dcm: &FileDicomObject<InMemDicomObject>,
+    ) -> Result<MammogramRecord> {
+        let mut info = dicom_info_from_file(Path::new(""), &id, dcm);
+        let metadata = planning_metadata(&mut info, dcm);
+        let reason = info.exclusion;
+        self.infos.push(info);
+        MammogramRecord::from_dicom_with_metadata(id, dcm, metadata?, reason)
+    }
+
+    pub fn blocked_paths(&self) -> BTreeSet<PathBuf> {
+        selection_exclusions(&self.infos).1
+    }
+}
+
+pub(crate) fn validation_info(
+    path: &Path,
+    dcm: &FileDicomObject<InMemDicomObject>,
+    metadata: Option<&crate::MammogramMetadata>,
+) -> DicomFileInfo {
+    let mut info = dicom_info_from_file(Path::new(""), path, dcm);
+    set_selection_info(&mut info, dcm, metadata);
+    info
+}
+
+fn planning_metadata(
+    info: &mut DicomFileInfo,
+    dcm: &FileDicomObject<InMemDicomObject>,
+) -> Result<crate::MammogramMetadata> {
+    let metadata = crate::MammogramExtractor::extract_file(dcm);
+    set_selection_info(info, dcm, metadata.as_ref().ok());
+    metadata
+}
+
+// Stack IDs have meaning only within their dimension organization.
+fn dimension_organization(dcm: &InMemDicomObject) -> Option<String> {
+    let organizations = dcm
+        .element(tags::DIMENSION_ORGANIZATION_SEQUENCE)
+        .ok()
+        .and_then(|e| e.items())
+        .unwrap_or_default();
+    let uid = if let [organization] = organizations {
+        get_string(organization, tags::DIMENSION_ORGANIZATION_UID)?
+    } else {
+        let mapped: BTreeSet<_> = dcm
+            .element(tags::DIMENSION_INDEX_SEQUENCE)
+            .ok()?
+            .items()?
+            .iter()
+            .filter_map(|item| {
+                let pointer = item
+                    .element(tags::DIMENSION_INDEX_POINTER)
+                    .ok()?
+                    .value()
+                    .to_tag()
+                    .ok()?;
+                if !matches!(pointer, tags::STACK_ID | tags::IN_STACK_POSITION_NUMBER) {
+                    return None;
+                }
+                get_string(item, tags::DIMENSION_ORGANIZATION_UID)
+            })
+            .collect();
+        if mapped.len() != 1 {
+            return None;
+        }
+        let uid = mapped.into_iter().next()?;
+        (organizations.is_empty()
+            || organizations.iter().any(|item| {
+                get_string(item, tags::DIMENSION_ORGANIZATION_UID).as_ref() == Some(&uid)
+            }))
+        .then_some(uid)?
+    };
+    Some(uid)
+}
+
+fn collect_frame_stacks(info: &mut DicomFileInfo, dcm: &InMemDicomObject) {
+    // Concatenation UIDs already link split objects separately. They
+    // cannot establish a conflicting dimension organization.
+    let scope = dimension_organization(dcm);
+    let mut stacks = BTreeSet::new();
+    for tag in [
+        tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+        tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+    ] {
+        for group in dcm
+            .element(tag)
+            .ok()
+            .and_then(|e| e.items())
+            .unwrap_or_default()
+        {
+            for item in group
+                .element(tags::FRAME_CONTENT_SEQUENCE)
+                .ok()
+                .and_then(|e| e.items())
+                .unwrap_or_default()
+            {
+                let position = get_i32(item, tags::IN_STACK_POSITION_NUMBER).filter(|p| *p > 0);
+                info.stack_position = info.stack_position.max(position);
+                if let (Some(org), Some(stack)) = (&scope, get_string(item, tags::STACK_ID)) {
+                    stacks.insert((org.clone(), stack));
+                }
+            }
+        }
+    }
+    info.frame_stacks = stacks.into_iter().collect();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlanePosition {
+    normal: Option<[f64; 3]>,
+    point: [f64; 3],
+}
+
+impl PlanePosition {
+    fn separated(self, other: Self) -> bool {
+        // Only compare parallel planes. In-plane displacement is not slice spacing.
+        let (Some(normal), Some(other_normal)) =
+            (self.normal.or(other.normal), other.normal.or(self.normal))
+        else {
+            return self.point[2] != other.point[2];
+        };
+        let dot = normal
+            .iter()
+            .zip(other_normal)
+            .map(|(x, y)| x * y)
+            .sum::<f64>();
+        let distance = |n: [f64; 3]| {
+            (0..3)
+                .map(|i| (self.point[i] - other.point[i]) * n[i])
+                .sum::<f64>()
+                .abs()
+        };
+        dot.abs() > 1.0 - 1e-6 && distance(normal).min(distance(other_normal)) > 1e-6
+    }
+}
+
+fn collect_plane_coordinates(info: &mut DicomFileInfo, dcm: &InMemDicomObject) {
+    fn values<const N: usize>(item: &InMemDicomObject, tag: Tag) -> Option<[f64; N]> {
+        let data: [f64; N] = item
+            .element(tag)
+            .ok()?
+            .to_multi_float64()
+            .ok()?
+            .try_into()
+            .ok()?;
+        data.iter().all(|v| v.is_finite()).then_some(data)
+    }
+    let groups = [
+        tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+        tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+    ];
+    let normal = |item: &InMemDicomObject| {
+        let [a, b, c, d, e, f] = values::<6>(item, tags::IMAGE_ORIENTATION_PATIENT)?;
+        let cross = [b * f - c * e, c * d - a * f, a * e - b * d];
+        let norm = cross.iter().map(|x| x * x).sum::<f64>().sqrt();
+        (norm.is_finite() && norm >= 1e-6).then(|| cross.map(|x| x / norm))
+    };
+    let nested = |tag, sequence| {
+        dcm.element(tag)
+            .ok()
+            .and_then(|e| e.items())
+            .unwrap_or_default()
+            .iter()
+            .flat_map(move |group| {
+                group
+                    .element(sequence)
+                    .ok()
+                    .and_then(|e| e.items())
+                    .unwrap_or_default()
+            })
+    };
+    let top = normal(dcm);
+    let [per_frame, shared] =
+        groups.map(|tag| nested(tag, tags::PLANE_ORIENTATION_SEQUENCE).find_map(normal));
+    let point = |item: &InMemDicomObject| values::<3>(item, tags::IMAGE_POSITION_PATIENT);
+    let [frame_point, shared_point] =
+        groups.map(|tag| nested(tag, tags::PLANE_POSITION_SEQUENCE).find_map(point));
+    info.plane_positions = [
+        (point(dcm), top.or(per_frame).or(shared)),
+        (frame_point, per_frame.or(shared).or(top)),
+        (shared_point, shared.or(per_frame).or(top)),
+    ]
+    .map(|(point, normal)| point.map(|point| PlanePosition { normal, point }));
+    let mut directions = info
+        .plane_positions
+        .iter()
+        .flatten()
+        .filter_map(|p| p.normal);
+    info.orientation = directions
+        .next()
+        .or(per_frame)
+        .or(shared)
+        .or(top)
+        .filter(|n| directions.all(|v| parallel(*n, v)));
+}
+
+fn parallel(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>().abs() > 1.0 - 1e-6
+}
+
+fn set_selection_info(
+    info: &mut DicomFileInfo,
+    dcm: &FileDicomObject<InMemDicomObject>,
+    metadata: Option<&crate::MammogramMetadata>,
+) {
+    if let Some(m) = metadata {
+        info.dbt_slice = m.dbt_object_kind == crate::types::DbtObjectKind::Slice;
+        info.structured_2d = m.mammogram_type == crate::types::MammogramType::DbtMip;
+        info.inferred_2d =
+            crate::extraction::mammo_type::is_synth_2d_from_tomosynthesis(dcm, &m.image_type);
+    }
+    // Preserve frame-level markers for selection without changing conversion metadata.
+    // Check the original field positions in each item, including empty values.
+    let conventional = selection_class(info)
+        .as_deref()
+        .is_some_and(|uid| CONVENTIONAL_MAMMOGRAPHY_SOP_CLASS_UIDS.contains(&uid));
+    let addition = |item: &InMemDicomObject, tag: Tag| {
+        item.element(tag)
+            .ok()
+            .and_then(|e| e.to_multi_str().ok())
+            .is_some_and(|fields| {
+                let mut parts = fields.iter().flat_map(|s| s.split('\\')).skip(2);
+                parts.next().is_some_and(|v| {
+                    v.trim().eq_ignore_ascii_case("TOMOSYNTHESIS")
+                        || (v.trim().eq_ignore_ascii_case("POST_CONTRAST") && conventional)
+                }) && parts
+                    .next()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("ADDITION"))
+            })
+    };
+    info.contrast_addition = addition(dcm, tags::IMAGE_TYPE);
+    collect_frame_stacks(info, dcm);
+    if info.number_of_frames.unwrap_or(1) == 1 {
+        collect_plane_coordinates(info, dcm);
+    }
+    for item in crate::extraction::acquisition::frame_types(dcm) {
+        info.contrast_addition |= addition(item, tags::FRAME_TYPE);
+        info.volumetric |= string_eq(&get_string(item, tags::VOLUMETRIC_PROPERTIES), "VOLUME");
+
+        info.frame_type
+            .extend(get_multi_string(item, tags::FRAME_TYPE));
+    }
+    // Use only agreement between structured side fields for separation.
+    // A non-MG endpoint can supply this evidence even if extraction fails.
+    let frame_sides = [
+        tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+        tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE,
+    ]
+    .into_iter()
+    .flat_map(|tag| {
+        dcm.element(tag)
+            .ok()
+            .and_then(|e| e.items())
+            .unwrap_or_default()
+    })
+    .flat_map(|group| {
+        group
+            .element(tags::FRAME_ANATOMY_SEQUENCE)
+            .ok()
+            .and_then(|e| e.items())
+            .unwrap_or_default()
+    })
+    .filter_map(|item| get_string(item, tags::FRAME_LATERALITY));
+    let mut sides = [info.image_laterality.clone(), info.laterality.clone()]
+        .into_iter()
+        .flatten()
+        .chain(frame_sides)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| crate::registry::parse_laterality_value(&value));
+    info.resolved_side = sides
+        .next()
+        .flatten()
+        .filter(|first| first.is_unilateral() && sides.all(|s| s == Some(*first)));
+    info.resolved_view = crate::extraction::view_position::structured_projection(dcm);
+    info.exclusion = crate::extraction::acquisition::exclusion(dcm);
+    info.excluded_acquisition = match info.exclusion {
+        Some("failed_exposure") => {
+            crate::extraction::acquisition::acquisition_exclusion(dcm).is_some()
+        }
+        Some(_) => true,
+        None => false,
+    };
+}
+
+fn read_dicom_info(
+    input: &Path,
+    path: &Path,
+    planning: bool,
+) -> std::result::Result<DicomFileInfo, String> {
     let dcm = open_dicom_metadata(path)?;
-    Ok(dicom_info_from_file(input, path, &dcm))
+    let mut info = dicom_info_from_file(input, path, &dcm);
+    if planning {
+        // Nonstandard extensions still contribute projection evidence.
+        // Their records are never candidates for preferred 2D views.
+        let _ = planning_metadata(&mut info, &dcm);
+    }
+    Ok(info)
 }
 
 fn read_dicom_info_with_record(
@@ -773,7 +1154,8 @@ fn read_dicom_info_with_record(
     record_errors_as_warnings: bool,
 ) -> std::result::Result<(DicomFileInfo, Option<Result<MammogramRecord>>), String> {
     let dcm = open_dicom_metadata(path)?;
-    let info = dicom_info_from_file(input, path, &dcm);
+    let mut info = dicom_info_from_file(input, path, &dcm);
+    let metadata = planning_metadata(&mut info, &dcm);
     let record = if let Some(modality) = non_mg_modality(&info) {
         record_errors_as_warnings.then(|| {
             Err(MammocatError::ExtractionError(format!(
@@ -781,7 +1163,9 @@ fn read_dicom_info_with_record(
             )))
         })
     } else {
-        Some(MammogramRecord::from_file_dicom(path.to_path_buf(), &dcm))
+        Some(metadata.and_then(|m| {
+            MammogramRecord::from_dicom_with_metadata(path.to_path_buf(), &dcm, m, info.exclusion)
+        }))
     };
     Ok((info, record))
 }
@@ -808,7 +1192,28 @@ fn dicom_info_from_file(
 ) -> DicomFileInfo {
     let relative_path = path.strip_prefix(input).unwrap_or(path).to_path_buf();
 
+    let concatenation = [
+        get_string(dcm, tags::CONCATENATION_UID),
+        get_string(dcm, tags::SOP_INSTANCE_UID_OF_CONCATENATION_SOURCE),
+    ];
     DicomFileInfo {
+        // The first fragment has offset zero. The total count is optional.
+        split_part: get_u16(dcm, tags::IN_CONCATENATION_NUMBER).is_some_and(|v| v >= 1)
+            || (concatenation.iter().any(Option::is_some)
+                && get_i32(dcm, tags::CONCATENATION_FRAME_OFFSET_NUMBER) == Some(0))
+            || get_u16(dcm, tags::IN_CONCATENATION_TOTAL_NUMBER).is_some_and(|v| v > 1)
+            || get_i32(dcm, tags::CONCATENATION_FRAME_OFFSET_NUMBER).is_some_and(|v| v > 0),
+        volumetric: get_string(dcm, tags::VOLUMETRIC_PROPERTIES)
+            .is_some_and(|v| v.eq_ignore_ascii_case("VOLUME"))
+            || concatenation.iter().any(Option::is_some),
+        concatenation,
+        excluded_acquisition: false,
+        exclusion: None,
+        resolved_view: None,
+        resolved_side: None,
+        structured_2d: false,
+        inferred_2d: false,
+        dbt_slice: false,
         relative_path,
         study_instance_uid: get_string(dcm, tags::STUDY_INSTANCE_UID),
         series_instance_uid: get_string(dcm, tags::SERIES_INSTANCE_UID),
@@ -822,6 +1227,9 @@ fn dicom_info_from_file(
         modality: get_string(dcm, tags::MODALITY),
         number_of_frames: get_i32(dcm, tags::NUMBER_OF_FRAMES),
         instance_number: get_i32(dcm, tags::INSTANCE_NUMBER),
+        slice_location: get_string(dcm, tags::SLICE_LOCATION)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite()),
         image_position_z: get_image_position_z(dcm),
         rows: get_u16(dcm, tags::ROWS),
         columns: get_u16(dcm, tags::COLUMNS),
@@ -836,6 +1244,18 @@ fn dicom_info_from_file(
         view_position: get_string(dcm, tags::VIEW_POSITION),
         series_description: get_string(dcm, tags::SERIES_DESCRIPTION),
         image_type: get_multi_string(dcm, tags::IMAGE_TYPE),
+        frame_type: Vec::new(),
+        contrast_addition: false,
+        plane_positions: [None; 3],
+        orientation: None,
+        reference_uid: get_string(dcm, tags::FRAME_OF_REFERENCE_UID),
+        meta_class: Some(dcm.meta().media_storage_sop_class_uid().trim().to_owned()),
+        frame_stacks: Vec::new(),
+        stack_position: None,
+        sop_uid: get_string(dcm, tags::SOP_INSTANCE_UID).or_else(|| {
+            let uid = dcm.meta().media_storage_sop_instance_uid().trim();
+            (!uid.is_empty()).then(|| uid.to_owned())
+        }),
     }
 }
 
@@ -848,6 +1268,717 @@ fn is_multiframe_dbt(info: &DicomFileInfo) -> bool {
 
 fn has_dbt_evidence(items: &[DicomFileInfo]) -> bool {
     items.iter().any(has_dbt_text_evidence)
+}
+
+fn selection_exclusions(
+    infos: &[DicomFileInfo],
+) -> (BTreeMap<PathBuf, &'static str>, BTreeSet<PathBuf>) {
+    // Concatenation and source UIDs identify split objects even without a series.
+    // Keep the UID namespaces separate and never join distinct known studies.
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Link<'a> {
+        Series(&'a str),
+        Instance(&'a str),
+        Stack(&'a str, &'a str),
+        Concatenation(&'a str),
+    }
+
+    // A missing ordinal on one fragment does not invalidate split evidence
+    // from another fragment. Ignore copied identifiers on standalone 2D views.
+    let mut fragments = BTreeMap::new();
+    for info in infos
+        .iter()
+        .filter(|i| i.split_part || i.stack_position.is_some_and(|n| n > 1))
+    {
+        for (index, uid) in info.concatenation.iter().enumerate() {
+            if let Some(uid) = uid {
+                fragments
+                    .entry((index, uid))
+                    .or_insert_with(Vec::new)
+                    .push(info);
+            }
+        }
+    }
+    fn keys<'a>(
+        info: &'a DicomFileInfo,
+        fragments: &BTreeMap<(usize, &String), Vec<&DicomFileInfo>>,
+    ) -> impl Iterator<Item = Link<'a>> + use<'a> {
+        let independent = info.number_of_frames.unwrap_or(1) == 1 && has_explicit_2d_evidence(info);
+        let fragment = |index: usize| {
+            info.concatenation[index]
+                .as_ref()
+                .filter(|uid| {
+                    !independent
+                        || fragments.get(&(index, *uid)).is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                info.study_instance_uid
+                                    .as_ref()
+                                    .zip(part.study_instance_uid.as_ref())
+                                    .is_none_or(|(a, b)| a == b)
+                                    && info
+                                        .series_instance_uid
+                                        .as_ref()
+                                        .zip(part.series_instance_uid.as_ref())
+                                        .is_none_or(|(a, b)| a == b)
+                                    && info
+                                        .resolved_side
+                                        .zip(part.resolved_side)
+                                        .is_none_or(|(a, b)| a == b)
+                                    && info
+                                        .resolved_view
+                                        .zip(part.resolved_view)
+                                        .is_none_or(|(a, b)| a == b)
+                            })
+                        })
+                })
+                .map(String::as_str)
+        };
+        [
+            info.series_instance_uid.as_deref().map(Link::Series),
+            info.sop_uid.as_deref().map(Link::Instance),
+            fragment(0).map(Link::Concatenation),
+            fragment(1).map(Link::Instance),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(
+            info.frame_stacks
+                .iter()
+                .map(|(org, id)| Link::Stack(org, id)),
+        )
+    }
+
+    let mut members = BTreeMap::new();
+    let mut pending = Vec::new();
+    let mut blocked = BTreeMap::new();
+    let mut paths = BTreeSet::new();
+    for info in infos {
+        for key in keys(info, &fragments) {
+            members.entry(key).or_insert_with(Vec::new).push(info);
+            if let Some(reason) = info.exclusion {
+                pending.push((key, info.study_instance_uid.as_ref(), reason));
+            }
+        }
+        if let Some(reason) = info.exclusion {
+            blocked.insert(info.relative_path.clone(), reason);
+            paths.insert(info.relative_path.clone());
+        }
+    }
+
+    // Follow partial headers through a member carrying both identifiers.
+    // A missing study can inherit context but cannot connect two known studies.
+    let mut visited = BTreeSet::new();
+    // Keep a linked component together for ordering, including endpoints
+    // that carry a concatenation identifier but no series identifier.
+    // Visit study-less rejection seeds first so that input order cannot
+    // narrow the set of reachable study contexts.
+    pending.sort_unstable_by_key(|&(key, study, reason)| (study, key, reason));
+    for seed in pending {
+        if visited.contains(&(seed.0, seed.1)) {
+            continue;
+        }
+        // A new seed can overlap a completed traversal. Include that overlap
+        // in its ordering evidence rather than truncating the component.
+        let mut reached = BTreeSet::from([(seed.0, seed.1)]);
+        let mut expanded = BTreeSet::new();
+        let mut queue = vec![seed];
+        let mut component = BTreeMap::new();
+        let mut linked = BTreeSet::new();
+        while let Some((key, study, reason)) = queue.pop() {
+            let compatible = |info: &DicomFileInfo| {
+                study
+                    .zip(info.study_instance_uid.as_ref())
+                    .is_none_or(|(a, b)| a == b)
+            };
+            let group = &members[&key];
+            // Repeated copies of one eligible instance cannot confirm a link.
+            let check_links = !matches!(key, Link::Series(_))
+                && group.iter().any(|i| {
+                    i.exclusion.is_some() || i.sop_uid.is_none() || i.sop_uid != group[0].sop_uid
+                });
+            for &info in group.iter().filter(|i| compatible(i)) {
+                let own = info.study_instance_uid.as_ref();
+                blocked.entry(info.relative_path.clone()).or_insert(reason);
+                let context = study.or(own);
+                // Reuse the same borrowed header across compatible contexts.
+                // An unscoped match already applies to every study in this component.
+                if context.is_none() || !component.contains_key(&(None, &info.relative_path)) {
+                    component.insert((context, &info.relative_path), info);
+                }
+                if check_links {
+                    for other in group.iter().filter(|other| {
+                        other.relative_path != info.relative_path
+                            && (other.exclusion.is_some()
+                                || other.sop_uid.is_none()
+                                || other.sop_uid != info.sop_uid)
+                            && compatible(other)
+                            && own
+                                .zip(other.study_instance_uid.as_ref())
+                                .is_none_or(|(a, b)| a == b)
+                    }) {
+                        let peer = other.study_instance_uid.as_ref();
+                        linked.insert((context.or(peer), &info.relative_path));
+                        if context.is_some() || peer.is_none() {
+                            break;
+                        }
+                    }
+                }
+                if expanded.insert((&info.relative_path, context)) {
+                    for other in keys(info, &fragments).filter(|other| *other != key) {
+                        if reached.insert((other, context)) {
+                            queue.push((other, context, reason));
+                        }
+                    }
+                }
+            }
+        }
+        visited.extend(reached);
+        let mut studies = BTreeMap::new();
+        for ((study, _), info) in component {
+            studies.entry(study).or_insert_with(Vec::new).push(info);
+        }
+        let unscoped = studies.remove(&None).unwrap_or_default();
+        if studies.is_empty() {
+            studies.insert(None, Vec::new());
+        }
+        for (study, mut group) in studies {
+            group.extend_from_slice(&unscoped);
+            let mut stacks = BTreeSet::new();
+            mark_stack_members(
+                group
+                    .iter()
+                    .copied()
+                    .filter(|i| stack_candidate(i))
+                    .collect(),
+                &mut stacks,
+            );
+            // Propagate membership only inside this study context. A copy
+            // without a study UID cannot pass an inherited exclusion onward.
+            let mut excluded_instances = BTreeSet::new();
+            for info in &group {
+                let path = &info.relative_path;
+                if info.exclusion.is_some()
+                    || linked.contains(&(study, path))
+                    || linked.contains(&(None, path))
+                    || !has_independent_2d_evidence(info, stacks.contains(path))
+                {
+                    paths.insert(path.clone());
+                    if let Some(uid) = &info.sop_uid {
+                        excluded_instances.insert(uid);
+                    }
+                }
+            }
+            for info in group {
+                if info
+                    .sop_uid
+                    .as_ref()
+                    .is_some_and(|uid| excluded_instances.contains(uid))
+                {
+                    paths.insert(info.relative_path.clone());
+                }
+            }
+        }
+    }
+    (blocked, paths)
+}
+
+// Aggregate ordering evidence once per compatible projection. A series
+// description is weaker than distinct spatial positions, but instance
+// numbers alone cannot disprove an explicit synthetic view name.
+#[derive(Clone, Default)]
+struct StackEvidence {
+    planes: Vec<(Option<String>, [Option<PlanePosition>; 3])>,
+
+    first_location: Option<f64>,
+    first_instance: Option<i32>,
+    distinct_positions: bool,
+    distinct_instances: bool,
+    first_derived: Option<i32>,
+    distinct_derived: bool,
+    missing_position: bool,
+    tomo: bool,
+    slice: bool,
+}
+
+fn reconstruction_type(info: &DicomFileInfo) -> bool {
+    info.image_type.iter().chain(&info.frame_type).any(|v| {
+        matches!(
+            v.to_ascii_uppercase().as_str(),
+            "TOMOSYNTHESIS" | "MAXIMUM" | "MEAN"
+        )
+    })
+}
+
+fn scout_only(info: &DicomFileInfo) -> bool {
+    !has_slice_marker(info)
+        && !reconstruction_type(info)
+        && info.image_type.iter().chain(&info.frame_type).any(|s| {
+            matches!(
+                crate::extraction::acquisition::acquisition_mode(&s.to_ascii_uppercase()),
+                "TOMO_SCOUT" | "STEREO_SCOUT" | "STEREO"
+            )
+        })
+}
+
+fn supplies_geometry(info: &DicomFileInfo) -> bool {
+    info.number_of_frames.unwrap_or(1) == 1
+        && !has_explicit_2d_evidence(info)
+        && !scout_only(info)
+        && (!info.excluded_acquisition || strong_slice_evidence(info) || reconstruction_type(info))
+        && (has_stack_evidence(info)
+            || !info
+                .image_type
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ORIGINAL")))
+}
+
+impl StackEvidence {
+    fn observe(&mut self, info: &DicomFileInfo, direction: Option<[f64; 3]>) {
+        if info.number_of_frames.unwrap_or(1) == 1 && has_explicit_2d_evidence(info) {
+            return;
+        }
+        if scout_only(info) {
+            return;
+        }
+        self.tomo |= has_stack_evidence(info);
+        self.distinct_positions |= info.stack_position.is_some_and(|position| position > 1);
+        if !supplies_geometry(info) {
+            return;
+        }
+        if let Some(location) = info.slice_location {
+            self.distinct_positions |= *self.first_location.get_or_insert(location) != location;
+        }
+        let marked = has_slice_marker(info) || info.dbt_slice;
+        let ordered = marked || (info.volumetric && stack_description(info)) || !named_2d(info);
+        self.slice |= ordered && strong_slice_evidence(info);
+        // Compare independent files only. A missing functional-group position
+        // may be supplied by another source, but two known coordinate systems
+        // cannot establish a distance across frames of reference.
+        let positions = info.plane_positions.map(|plane| {
+            plane.map(|mut p| {
+                p.normal = p.normal.or(direction);
+                p
+            })
+        });
+        if !self.is_stack() && positions.iter().any(Option::is_some) {
+            let mut duplicate = false;
+            for (reference, previous) in &self.planes {
+                if reference
+                    .as_ref()
+                    .zip(info.reference_uid.as_ref())
+                    .is_some_and(|(a, b)| a != b)
+                {
+                    continue;
+                }
+                if reference == &info.reference_uid && previous == &positions {
+                    duplicate = true;
+                }
+                for (index, plane) in positions.iter().enumerate() {
+                    let Some(position) = plane else {
+                        continue;
+                    };
+                    if previous.iter().enumerate().any(|(j, other)| {
+                        // A shared vs per-frame comparison is necessary when
+                        // the two files store their positions in different groups.
+                        (index == j || (previous[index].is_none() || positions[j].is_none()))
+                            && other.is_some_and(|other| other.separated(*position))
+                    }) {
+                        self.distinct_positions = true;
+                        break;
+                    }
+                }
+                if self.distinct_positions {
+                    break;
+                }
+            }
+            if !duplicate && !self.distinct_positions {
+                self.planes.push((info.reference_uid.clone(), positions));
+            }
+        }
+        let ordinary_repeat = info
+            .image_type
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("ORIGINAL"));
+        if ordered && (!info.excluded_acquisition || strong_slice_evidence(info)) {
+            if let Some(n) = info.instance_number {
+                if !ordinary_repeat && !contrast_exposure(info) {
+                    self.missing_position |= info.plane_positions.iter().all(Option::is_none);
+                    self.distinct_derived |= *self.first_derived.get_or_insert(n) != n;
+                }
+                self.distinct_instances |= *self.first_instance.get_or_insert(n) != n;
+            }
+        }
+    }
+
+    fn is_stack(&self) -> bool {
+        self.tomo
+            && (self.distinct_positions
+                || (self.missing_position && self.distinct_derived)
+                || (self.slice && self.distinct_instances))
+    }
+}
+
+fn selection_class(info: &DicomFileInfo) -> &Option<String> {
+    if info.sop_class_uid.is_some() {
+        &info.sop_class_uid
+    } else {
+        &info.meta_class
+    }
+}
+
+fn ct_slice_storage(info: &DicomFileInfo) -> bool {
+    [uids::CT_IMAGE_STORAGE, uids::ENHANCED_CT_IMAGE_STORAGE]
+        .iter()
+        .any(|uid| string_eq(selection_class(info), uid))
+}
+
+fn legacy_slice_storage(info: &DicomFileInfo) -> bool {
+    ct_slice_storage(info) || string_eq(selection_class(info), BREAST_TOMOSYNTHESIS_SOP_CLASS_UID)
+}
+
+// Keep selection evidence separate from standalone conversion eligibility.
+fn strong_slice_evidence(info: &DicomFileInfo) -> bool {
+    info.split_part
+        || info.stack_position.is_some()
+        || !info.frame_stacks.is_empty()
+        || info.volumetric
+        || has_slice_marker(info)
+        || info.dbt_slice
+        || legacy_slice_storage(info)
+}
+
+fn has_stack_evidence(info: &DicomFileInfo) -> bool {
+    strong_slice_evidence(info)
+        || (info.number_of_frames.unwrap_or(1) > 1 && reconstruction_type(info))
+        || stack_description(info)
+        || info.image_type.iter().chain(&info.frame_type).any(|s| {
+            let token = s.to_ascii_uppercase();
+            token == "DBT" || (token.contains("TOMO") && !token.contains("PROJ"))
+        })
+}
+
+fn stack_description(info: &DicomFileInfo) -> bool {
+    info.series_description.as_deref().is_some_and(|s| {
+        s.to_ascii_lowercase().contains("tomo")
+            || s.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word.eq_ignore_ascii_case("DBT"))
+    })
+}
+
+fn contrast_exposure(info: &DicomFileInfo) -> bool {
+    info.contrast_addition
+        || info.image_type.iter().chain(&info.frame_type).any(|part| {
+            matches!(
+                part.to_ascii_uppercase().as_str(),
+                "POST_CONTRAST" | "PRE_CONTRAST" | "LOW_ENERGY" | "HIGH_ENERGY"
+            )
+        })
+}
+
+fn stack_candidate(info: &DicomFileInfo) -> bool {
+    if info.number_of_frames.unwrap_or(1) > 1 {
+        return info.exclusion.is_some() || has_stack_evidence(info);
+    }
+    if info.exclusion.is_none()
+        && named_2d(info)
+        && !stack_description(info)
+        && !has_slice_marker(info)
+        && !info.dbt_slice
+        && !info.split_part
+        && !info.volumetric
+        && info.plane_positions.iter().all(Option::is_none)
+        && info.slice_location.is_none()
+        && info.stack_position.is_none()
+        && info.frame_stacks.is_empty()
+    {
+        return false;
+    }
+    if !strong_slice_evidence(info)
+        && contrast_exposure(info)
+        && info
+            .image_type
+            .first()
+            .is_some_and(|s| s.eq_ignore_ascii_case("ORIGINAL"))
+    {
+        return false;
+    }
+    if info.exclusion.is_some() {
+        return true;
+    }
+    info.stack_position.is_some() || !has_explicit_2d_evidence(info)
+}
+
+// Partition on each known field before collecting ordering evidence. A missing
+// value participates in each compatible group without joining conflicting ones.
+fn partition_projection<'a, K: Eq + std::hash::Hash>(
+    infos: Vec<&'a DicomFileInfo>,
+    key: impl Fn(&DicomFileInfo) -> Option<K>,
+    mut visit: impl FnMut(Vec<&'a DicomFileInfo>),
+) {
+    let mut groups = std::collections::HashMap::new();
+    let mut unknown = Vec::new();
+    for info in infos {
+        if let Some(value) = key(info) {
+            groups.entry(value).or_insert_with(Vec::new).push(info);
+        } else {
+            unknown.push(info);
+        }
+    }
+    if groups.is_empty() {
+        visit(unknown);
+    } else {
+        for mut group in groups.into_values() {
+            group.extend_from_slice(&unknown);
+            visit(group);
+        }
+    }
+}
+
+fn mark_stack_members(infos: Vec<&DicomFileInfo>, paths: &mut BTreeSet<PathBuf>) {
+    partition_projection(
+        infos,
+        |i| i.resolved_side,
+        |side| {
+            partition_projection(
+                side,
+                |i| i.resolved_view,
+                |view| {
+                    if !mark_geometry(&view, paths) {
+                        // Ambiguous, excessively fragmented geometry in a rejected
+                        // component cannot safely establish independent views.
+                        if view.iter().any(|info| has_stack_evidence(info)) {
+                            paths.extend(
+                                view.iter()
+                                    .filter(|info| {
+                                        info.number_of_frames.unwrap_or(1) == 1
+                                            && (info.stack_position.is_some()
+                                                || !has_explicit_2d_evidence(info))
+                                    })
+                                    .map(|info| info.relative_path.clone()),
+                            );
+                        }
+                    }
+                },
+            );
+        },
+    );
+}
+
+// Bound the total work across all wildcard dimensions. A complete header
+// visits five partitions. Allow extra work for partial headers,
+// with a small fixed allowance for short series.
+fn mark_geometry(infos: &[&DicomFileInfo], paths: &mut BTreeSet<PathBuf>) -> bool {
+    #[derive(Hash, Eq, PartialEq)]
+    enum Key<'a> {
+        Reference(&'a str),
+        Stack(&'a str, &'a str),
+        Size(u16),
+    }
+    let mut remaining = infos.len().saturating_mul(64).max(4096);
+    let mut pending = vec![(0, infos.to_vec())];
+    while let Some((axis, group)) = pending.pop() {
+        if axis == 4 {
+            // Parallelism within tolerance is not transitive. Evaluate each
+            // observed direction against all compatible planes, including
+            // overlapping neighborhoods, independently of discovery order.
+            let mut directions: BTreeSet<_> = group
+                .iter()
+                .filter(|info| supplies_geometry(info))
+                .filter_map(|info| info.orientation.map(|n| Some(n.map(f64::to_bits))))
+                .collect();
+            if directions.is_empty() {
+                directions.insert(None);
+            }
+            for direction in directions {
+                let Some(left) = remaining.checked_sub(group.len()) else {
+                    return false;
+                };
+                remaining = left;
+                let normal = direction.map(|n| n.map(f64::from_bits));
+                let compatible = || {
+                    group.iter().copied().filter(|i| {
+                        normal
+                            .zip(i.orientation)
+                            .is_none_or(|(a, b)| parallel(a, b))
+                    })
+                };
+                let mut evidence = StackEvidence::default();
+                for info in compatible() {
+                    let Some(left) = remaining.checked_sub(evidence.planes.len()) else {
+                        return false;
+                    };
+                    remaining = left;
+                    evidence.observe(info, normal);
+                    if evidence.is_stack() {
+                        // An unmarked original can lie between confirmed slices.
+                        // Do not let it establish a stack or extend its spatial bounds.
+                        let depth = |plane: &PlanePosition| {
+                            let n = normal.unwrap_or([0., 0., 1.]);
+                            (0..3).map(|i| plane.point[i] * n[i]).sum::<f64>()
+                        };
+                        let bounds = |field: fn(&DicomFileInfo) -> Option<f64>| {
+                            compatible()
+                                .filter(|i| supplies_geometry(i))
+                                .filter_map(field)
+                                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                                    (lo.min(v), hi.max(v))
+                                })
+                        };
+                        let location = bounds(|i| i.slice_location);
+                        let ordinal = bounds(|i| i.instance_number.map(f64::from));
+                        let between = |v: f64, (lo, hi): (f64, f64)| lo < v && v < hi;
+                        let (low, high) = compatible()
+                            .filter(|i| supplies_geometry(i))
+                            .flat_map(|i| i.plane_positions.iter().flatten().map(depth))
+                            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                                (lo.min(v), hi.max(v))
+                            });
+                        let interior = |i: &DicomFileInfo| {
+                            // Copied plane coordinates may contradict both other
+                            // ordering fields. Check each within the confirmed stack.
+                            i.plane_positions
+                                .iter()
+                                .flatten()
+                                .map(depth)
+                                .any(|v| between(v, (low, high)))
+                                || i.slice_location.is_some_and(|v| between(v, location))
+                                || i.instance_number
+                                    .is_some_and(|n| between(f64::from(n), ordinal))
+                        };
+                        // A first position alone is also common on generated views.
+                        // Require a later position in the same geometry group.
+                        let numbered =
+                            compatible().any(|i| i.stack_position.is_some_and(|n| n > 1));
+                        paths.extend(
+                            compatible()
+                                .filter(|i| numbered || !has_explicit_2d_evidence(i))
+                                .filter(|i| {
+                                    has_stack_evidence(i)
+                                        || !i
+                                            .image_type
+                                            .first()
+                                            .is_some_and(|s| s.eq_ignore_ascii_case("ORIGINAL"))
+                                        || interior(i)
+                                })
+                                .map(|member| member.relative_path.clone()),
+                        );
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Stack IDs distinguish siblings only within one organization.
+        // Separate organizations can still describe the same spatial stack.
+        let shared_org = axis == 1 && {
+            let mut orgs = group
+                .iter()
+                .filter_map(|i| match i.frame_stacks.as_slice() {
+                    [(org, _)] => Some(org),
+                    _ => None,
+                });
+            orgs.next()
+                .is_some_and(|first| orgs.all(|org| org == first))
+        };
+        let mut known = std::collections::HashMap::new();
+        let mut unknown = Vec::new();
+        for info in group {
+            let key = match axis {
+                0 => info.reference_uid.as_deref().map(Key::Reference),
+                1 => match info.frame_stacks.as_slice() {
+                    [(org, id)] if shared_org => Some(Key::Stack(org, id)),
+                    _ => None,
+                },
+                2 => info.rows.filter(|v| *v > 0).map(Key::Size),
+                _ => info.columns.filter(|v| *v > 0).map(Key::Size),
+            };
+            if let Some(key) = key {
+                known.entry(key).or_insert_with(Vec::new).push(info);
+            } else {
+                unknown.push(info);
+            }
+        }
+        if known.is_empty() {
+            pending.push((axis + 1, unknown));
+        } else {
+            let cost = known.len().saturating_mul(unknown.len());
+            let Some(left) = remaining.checked_sub(cost) else {
+                return false;
+            };
+            remaining = left;
+            for mut group in known.into_values() {
+                group.extend_from_slice(&unknown);
+                pending.push((axis + 1, group));
+            }
+        }
+    }
+    true
+}
+
+fn has_slice_marker(info: &DicomFileInfo) -> bool {
+    // DICOM PS3.3 C.8.21.6.1.1 distinguishes reconstructed slices
+    // from generated 2D views in both Image Type and Frame Type.
+    [&info.image_type, &info.frame_type].iter().any(|fields| {
+        fields.iter().any(|s| {
+            matches!(
+                s.to_ascii_uppercase().as_str(),
+                "TOMO"
+                    | "VOLUME"
+                    | "TOMO_VOLUME"
+                    | "DBT_VOLUME"
+                    | "TOMO_SLICE"
+                    | "TOMO_RECON"
+                    | "TOMO_RECONSTRUCTION"
+                    | "DBT_SLICE"
+                    | "DBT_RECON"
+                    | "DBT_RECONSTRUCTION"
+            )
+        }) || fields.windows(2).any(|pair| {
+            pair[0].eq_ignore_ascii_case("TOMOSYNTHESIS")
+                && !(info.structured_2d && pair[1].eq_ignore_ascii_case("MAXIMUM"))
+                && matches!(
+                    pair[1].to_ascii_uppercase().as_str(),
+                    "NONE" | "MAXIMUM" | "MEAN"
+                )
+        })
+    })
+}
+
+fn has_explicit_2d_evidence(info: &DicomFileInfo) -> bool {
+    info.stack_position.is_none_or(|n| n <= 1)
+        && !info.split_part
+        && !info.dbt_slice
+        && !has_slice_marker(info)
+        && (info.structured_2d
+            || (info.contrast_addition
+                && selection_class(info).as_deref().is_some_and(|uid| {
+                    CONVENTIONAL_MAMMOGRAPHY_SOP_CLASS_UIDS.contains(&uid)
+                        || uid == BREAST_TOMOSYNTHESIS_SOP_CLASS_UID
+                }))
+            || info.image_type.iter().chain(&info.frame_type).any(|part| {
+                matches!(
+                    part.trim().to_ascii_uppercase().as_str(),
+                    "TOMO_2D" | "GENERATED_2D" | "LAPLACIAN_MIP"
+                )
+            }))
+}
+
+fn named_2d(info: &DicomFileInfo) -> bool {
+    info.inferred_2d
+        || info.series_description.as_ref().is_some_and(|s| {
+            crate::extraction::mammo_type::named_synthetic_view(&s.to_ascii_lowercase())
+        })
+}
+
+fn has_independent_2d_evidence(info: &DicomFileInfo, stack: bool) -> bool {
+    !info.split_part
+        && !info.dbt_slice
+        && info.number_of_frames.unwrap_or(1) == 1
+        && !stack
+        && !has_slice_marker(info)
+        && (has_explicit_2d_evidence(info)
+            || named_2d(info)
+            || (!info.volumetric && !legacy_slice_storage(info)))
 }
 
 fn is_clearly_conventional_mammography(info: &DicomFileInfo) -> bool {
@@ -2276,6 +3407,36 @@ mod tests {
     const ROWS: u16 = 2;
     const COLUMNS: u16 = 2;
     const BYTES_PER_FRAME: usize = ROWS as usize * COLUMNS as usize * 2;
+
+    #[test]
+    fn incomplete_geometry_does_not_expand_independent_keys() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("frame.dcm");
+        write_test_slice(&path, SERIES_UID, 1, ROWS, frame_bytes(1, BYTES_PER_FRAME));
+        let dcm = open_file(&path).unwrap();
+        let mut infos = Vec::new();
+        for n in 1..=16 {
+            for key in 0..4 {
+                let mut info = dicom_info_from_file(temp.path(), &path, &dcm);
+                info.relative_path = PathBuf::from(format!("{n}-{key}"));
+                info.rows = (key == 0).then_some(n);
+                info.columns = (key == 1).then_some(n);
+                info.reference_uid = (key == 2).then(|| format!("1.2.3.{n}"));
+                if key == 3 {
+                    info.frame_stacks.push(("1.2.3.5".into(), n.to_string()));
+                }
+                info.instance_number = Some(n.into());
+                infos.push(info);
+            }
+        }
+        let mut paths = BTreeSet::new();
+        assert!(!mark_geometry(
+            &infos.iter().collect::<Vec<_>>(),
+            &mut paths
+        ));
+        mark_stack_members(infos.iter().collect(), &mut paths);
+        assert_eq!(paths.len(), infos.len());
+    }
 
     #[test]
     fn staging_uses_existing_output_filesystem() {

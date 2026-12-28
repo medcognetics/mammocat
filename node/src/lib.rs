@@ -2,12 +2,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::PathBuf;
 
-use dicom_object::OpenFileOptions;
+use dicom_object::{FileDicomObject, InMemDicomObject, OpenFileOptions};
 use mammocat_core::{
     assess_conventional_orientation as assess_core_conventional_orientation,
-    collect_dicom_files_recursively, get_preferred_views_filtered_with_study_mode_and_warnings,
-    DbtObjectKind, FilterConfig, Laterality, MammogramRecord as CoreMammogramRecord, MammogramType,
-    MammogramView, MammographyViewModifier, PreferenceOrder, StudySelectionMode,
+    get_preferred_views_filtered_with_study_mode_and_warnings, DbtObjectKind, FilterConfig,
+    Laterality, MammogramRecord as CoreMammogramRecord, MammogramType, MammogramView,
+    MammographyViewModifier, PreferenceOrder, StudySelectionMode,
     ViewFallbackPolicy as CoreViewFallbackPolicy, ViewModifierPolicy as CoreViewModifierPolicy,
     ViewPosition,
 };
@@ -197,9 +197,9 @@ enum ResolvedInput {
     ts_return_type = "MammogramMetadata"
 )]
 pub fn extract_metadata(env: Env, input: DicomInput) -> Result<Unknown<'static>> {
-    let input = resolve_input(input)?;
-    let record = record_from_resolved_input(input).map_err(to_napi_error)?;
-    env.to_js_value(&metadata_to_dto(&record.metadata))
+    let dcm = read_header(resolve_input(input)?)?;
+    let metadata = mammocat_core::MammogramExtractor::extract_file(&dcm).map_err(to_napi_error)?;
+    env.to_js_value(&metadata_to_dto(&metadata))
 }
 
 #[napi(
@@ -207,29 +207,25 @@ pub fn extract_metadata(env: Env, input: DicomInput) -> Result<Unknown<'static>>
     ts_return_type = "ConventionalOrientationAssessment"
 )]
 pub fn assess_conventional_orientation(env: Env, input: DicomInput) -> Result<Unknown<'static>> {
-    let input = resolve_input(input)?;
-    let assessment = match input {
-        ResolvedInput::Path(path) => {
-            let dcm = OpenFileOptions::new()
-                .read_until(mammocat_core::extraction::PIXEL_DATA_TAG)
-                .open_file(&path)
-                .map_err(|error| {
-                    Error::new(
-                        Status::GenericFailure,
-                        format!("Failed to open DICOM file {path}: {error}"),
-                    )
-                })?;
-            assess_core_conventional_orientation(&dcm)
-        }
-        ResolvedInput::Bytes { bytes, .. } => {
-            let dcm = OpenFileOptions::new()
-                .read_until(mammocat_core::extraction::PIXEL_DATA_TAG)
-                .from_reader(Cursor::new(bytes))
-                .map_err(|error| Error::new(Status::GenericFailure, error.to_string()))?;
-            assess_core_conventional_orientation(&dcm)
-        }
-    };
-    env.to_js_value(&orientation_to_dto(&assessment))
+    let dcm = read_header(resolve_input(input)?)?;
+    env.to_js_value(&orientation_to_dto(&assess_core_conventional_orientation(
+        &dcm,
+    )))
+}
+
+fn read_header(input: ResolvedInput) -> Result<FileDicomObject<InMemDicomObject>> {
+    let options = OpenFileOptions::new().read_until(mammocat_core::extraction::PIXEL_DATA_TAG);
+    match input {
+        ResolvedInput::Path(path) => options.open_file(&path).map_err(|error| {
+            Error::new(
+                Status::GenericFailure,
+                format!("Failed to open DICOM file {path}: {error}"),
+            )
+        }),
+        ResolvedInput::Bytes { bytes, .. } => options
+            .from_reader(Cursor::new(bytes))
+            .map_err(|error| Error::new(Status::GenericFailure, error.to_string())),
+    }
 }
 
 #[napi(
@@ -241,7 +237,11 @@ pub fn select_preferred_views(
     inputs: Vec<DicomInput>,
     options: Option<SelectionOptions>,
 ) -> Result<Unknown<'static>> {
-    env.to_js_value(&select_preferred_views_dto(inputs, options)?)
+    env.to_js_value(&select_preferred_views_dto(
+        inputs,
+        options,
+        Default::default(),
+    )?)
 }
 
 #[napi(ts_return_type = "PreferredViewSelection")]
@@ -250,7 +250,8 @@ pub fn select_preferred_views_from_directory(
     path: String,
     options: Option<SelectionOptions>,
 ) -> Result<Unknown<'static>> {
-    let files = collect_dicom_files_recursively(&PathBuf::from(&path)).map_err(to_napi_io_error)?;
+    let (batch, files) = mammocat_core::dbt::SelectionBatch::directory(&PathBuf::from(&path), true)
+        .map_err(to_napi_io_error)?;
     let inputs = files
         .into_iter()
         .map(|file_path| DicomInput {
@@ -259,12 +260,13 @@ pub fn select_preferred_views_from_directory(
             filename: None,
         })
         .collect();
-    env.to_js_value(&select_preferred_views_dto(inputs, options)?)
+    env.to_js_value(&select_preferred_views_dto(inputs, options, batch)?)
 }
 
 fn select_preferred_views_dto(
     inputs: Vec<DicomInput>,
     options: Option<SelectionOptions>,
+    mut batch: mammocat_core::dbt::SelectionBatch,
 ) -> Result<PreferredViewSelection> {
     let mut records = Vec::new();
     let mut input_errors = Vec::new();
@@ -273,9 +275,13 @@ fn select_preferred_views_dto(
         let input_index = index as u32;
         let resolved_input = resolve_input(input)?;
         let source = source_for_resolved_input(&resolved_input);
-        match record_from_resolved_input(resolved_input) {
-            Ok(mut record) => {
-                record.file_path = internal_input_id(input_index);
+        let id = internal_input_id(input_index);
+        let record = match resolved_input {
+            ResolvedInput::Path(path) => batch.read_file(std::path::Path::new(&path), id),
+            ResolvedInput::Bytes { bytes, .. } => batch.read_bytes(&bytes, id),
+        };
+        match record {
+            Ok(record) => {
                 records.push(IndexedRecord {
                     input_index,
                     source: source.clone().unwrap_or_default(),
@@ -291,6 +297,20 @@ fn select_preferred_views_dto(
         }
     }
 
+    let blocked = batch.blocked_paths();
+    records.retain(|entry| {
+        if !blocked.contains(&entry.record.file_path) {
+            return true;
+        }
+        input_errors.push(InputError {
+            input_index: entry.input_index,
+            source: (!entry.source.is_empty()).then(|| entry.source.clone()),
+            code: "selection_error".into(),
+            message: "incomplete DBT stack".into(),
+        });
+        false
+    });
+    input_errors.sort_by_key(|error| error.input_index);
     build_selection(records, input_errors, options)
 }
 
@@ -310,15 +330,6 @@ fn resolve_input(input: DicomInput) -> Result<ResolvedInput> {
         )),
         (Some(_), None) => Err(invalid_arg("DicomInput path must not be empty")),
         (None, None) => Err(invalid_arg("DicomInput must provide path or bytes")),
-    }
-}
-
-fn record_from_resolved_input(input: ResolvedInput) -> mammocat_core::Result<CoreMammogramRecord> {
-    match input {
-        ResolvedInput::Path(path) => CoreMammogramRecord::from_file(PathBuf::from(path)),
-        ResolvedInput::Bytes { bytes, filename } => {
-            CoreMammogramRecord::from_bytes(&bytes, filename.as_deref())
-        }
     }
 }
 

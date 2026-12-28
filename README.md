@@ -161,6 +161,24 @@ usable candidate is missing `StudyInstanceUID`.
 
 Candidate ranking first prefers standard CC/MLO base views, then views without CID 4015 modifiers other than Implant Displaced. An otherwise equivalent Implant Displaced view is preferred. Implant Displaced combined with another modifier remains a modified view.
 
+Selection records exclude recognized specimen, interventional, contrast subtraction,
+and failed exposures before ranking. The check uses image type, shared and per-frame X-ray 3D frame types, paddle,
+view and exposure fields, dedicated equipment, and narrow device-specific rules
+(FDR-3000AWS processing codes and gridless GE stereotactic dimensions).
+A biopsy history in the series description, low compression force, and diagnostic
+spot compression or magnification alone do not trigger this exclusion.
+
+For these acquisitions, `MammogramRecord` constructors return an extraction error
+with the reason. Batch selection skips the file. Use `MammogramExtractor` for
+metadata and `validate_dicom` for the selection reason. The collection planner
+withholds DBT series with an excluded member to prevent incomplete stacks.
+It follows series and concatenation identifiers across incomplete headers.
+It checks projection and ordering evidence before withholding 2D views that
+may be surviving slices. Explicit synthetic views can carry copied volume tags.
+For rejected series with many incompatible partial headers, selection limits
+the number of geometry combinations and withholds ambiguous DBT candidates.
+Standalone DBT conversion remains available.
+
 View admission is configured independently from ranking. `--only-standard-views` rejects all non-standard base views. `--allowed-fallback-views` always retains exact CC/MLO and admits only the listed ML, LM, LMO, XCCL, or XCCM fallbacks. `--only-unmodified-views` requires no recognized CID 4015 modifiers. `--allowed-view-modifiers` admits an unmodified view or a compound view only when every recognized modifier is listed. These filters run before study selection, so a fallback can never be merged from a different study. `--exclude-implants` remains separate because it evaluates breast-implant presence, not the Implant Displaced view modifier.
 
 Text and JSON output include the conventional orientation assessment for each selected

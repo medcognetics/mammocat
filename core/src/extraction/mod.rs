@@ -10,6 +10,7 @@
 //! - [`view_modifiers`]: Spot compression, magnification, and implant displaced detection
 //! - [`tags`]: DICOM tag constants and helper functions
 
+pub(crate) mod acquisition;
 pub mod laterality;
 pub mod mammo_type;
 pub mod orientation;
